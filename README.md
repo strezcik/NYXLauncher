@@ -1,0 +1,33 @@
+# Nyx Launcher
+
+The launcher for [Nyx](https://github.com/strezcik/NYX-Client), a black and white visual client for Minecraft 26.3. One exe for Windows: it brings Nyx, Nyx+ and Fabric API, downloads the game and starts it.
+
+**[Download NyxLauncher.exe](https://github.com/strezcik/NYXLauncher/releases/latest/download/NyxLauncher.exe)**
+
+- Sign in with Microsoft, with as many accounts as you like. You type your password on Microsoft's own page, never in the launcher.
+- Instances with their own mods, memory and edition, Nyx or Nyx+.
+- Mods from Modrinth and CurseForge, searched inside the launcher.
+- A bar tells you when a new version is out. Close it and it stays away until the next day.
+
+You need Java 25 and a Microsoft account that owns Minecraft: Java Edition.
+
+## Build
+
+Needs Rust and the Visual Studio C++ build tools.
+
+```
+cargo build --release    # target/release/NyxLauncher.exe
+cargo test
+```
+
+The two Nyx jars in `assets/mods` come from the client's repository.
+
+## New version
+
+Raise `version` in `Cargo.toml`, build, and make a release here with the tag `v<version>` and `NyxLauncher.exe` attached. Every launcher looks at the latest release when it starts and then once an hour.
+
+## License
+
+Copyright (C) 2026 strezcik. Nyx Launcher is free software under the [GNU General Public License v3.0](LICENSE): use, change and share it, as long as what you share stays open under the same license. It comes without any warranty.
+
+The Inter fonts keep their [own license](assets/Inter-LICENSE.txt), and so does Fabric API (Apache 2.0). Not an official Minecraft product, not approved by or associated with Mojang or Microsoft.

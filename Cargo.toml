@@ -1,0 +1,27 @@
+[package]
+name = "nyx-launcher"
+version = "0.2.0"
+edition = "2021"
+description = "A fast, slick launcher for the Nyx Minecraft client"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "NyxLauncher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.31"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

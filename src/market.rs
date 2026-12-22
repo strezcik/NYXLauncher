@@ -1,0 +1,458 @@
+//! Mod browser and installer: Modrinth API v2 and CurseForge (through the Curse.Tools mirror).
+
+use crate::launch::{hex, InstalledMod, MC_VERSION};
+use reqwest::blocking::Client;
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+const MR_BASE: &str = "https://api.modrinth.com/v2";
+const CF_BASE: &str = "https://api.curse.tools/v1";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Modrinth,
+    CurseForge,
+}
+
+impl Source {
+    pub fn key(self) -> &'static str {
+        match self {
+            Source::Modrinth => "modrinth",
+            Source::CurseForge => "curseforge",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Modrinth => "Modrinth",
+            Source::CurseForge => "CurseForge",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ModHit {
+    pub source: Source,
+    pub project_id: String,
+    pub title: String,
+    pub author: String,
+    pub description: String,
+    pub downloads: u64,
+    pub icon_url: Option<String>,
+    pub page_url: String,
+}
+
+#[derive(Clone, Debug)]
+struct FileRef {
+    title: String,
+    version: String,
+    filename: String,
+    url: String,
+    sha1: Option<String>,
+    icon_url: String,
+    page_url: String,
+}
+
+#[derive(Clone, Debug)]
+struct Dep {
+    project_id: String,
+}
+
+fn get_json(client: &Client, url: &str, query: &[(&str, &str)]) -> Result<Value, String> {
+    let mut req = client.get(url).header("Accept", "application/json");
+    if !query.is_empty() {
+        req = req.query(query);
+    }
+    let resp = req.send().map_err(|e| format!("Could not reach the mod site: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().map_err(|e| format!("{e}"))?;
+    if !status.is_success() {
+        let short: String = text.chars().take(120).collect();
+        return Err(format!("The mod site answered {status}. {short}"));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("Bad data from the mod site: {e}"))
+}
+
+fn api_headers() -> reqwest::header::HeaderMap {
+    let mut h = reqwest::header::HeaderMap::new();
+    h.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    h
+}
+
+pub fn new_client() -> Result<Client, String> {
+    Client::builder()
+        .user_agent(format!(
+            "NyxLauncher/{} (Minecraft launcher)",
+            crate::launch::LAUNCHER_VERSION
+        ))
+        .default_headers(api_headers())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| format!("{e}"))
+}
+
+pub fn search(client: &Client, source: Source, query: &str) -> Result<Vec<ModHit>, String> {
+    match source {
+        Source::Modrinth => {
+            // Three groups means AND: a mod, on Fabric, with a 26.3 version.
+            let facets = json!([
+                ["project_type:mod"],
+                ["categories:fabric"],
+                [format!("versions:{MC_VERSION}")]
+            ])
+            .to_string();
+            let q = query.trim();
+            // An empty query shows the most downloaded mods ("top mods"), not a random list.
+            let index = if q.is_empty() { "downloads" } else { "relevance" };
+            let v = get_json(
+                client,
+                &format!("{MR_BASE}/search"),
+                &[
+                    ("query", q),
+                    ("limit", "20"),
+                    ("index", index),
+                    ("facets", facets.as_str()),
+                ],
+            )?;
+            let mut out = Vec::new();
+            for h in v["hits"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+                let pid = h["project_id"].as_str().unwrap_or("").to_string();
+                let slug = h["slug"].as_str().filter(|s| !s.is_empty()).unwrap_or(&pid);
+                let page_url = format!("https://modrinth.com/mod/{slug}");
+                let icon_url = h["icon_url"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                out.push(ModHit {
+                    source,
+                    project_id: pid,
+                    title: h["title"].as_str().unwrap_or("").to_string(),
+                    author: h["author"].as_str().unwrap_or("").to_string(),
+                    description: h["description"].as_str().unwrap_or("").to_string(),
+                    downloads: h["downloads"].as_u64().unwrap_or(0),
+                    icon_url,
+                    page_url,
+                });
+            }
+            Ok(out)
+        }
+        Source::CurseForge => {
+            let mut q: Vec<(&str, &str)> = vec![
+                ("gameId", "432"),
+                ("classId", "6"),
+                ("gameVersion", MC_VERSION),
+                ("modLoaderType", "4"),
+                ("pageSize", "20"),
+                ("sortField", "2"),
+                ("sortOrder", "desc"),
+            ];
+            if !query.trim().is_empty() {
+                q.push(("searchFilter", query.trim()));
+            }
+            let v = get_json(client, &format!("{CF_BASE}/mods/search"), &q)?;
+            let mut out = Vec::new();
+            for m in v["data"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+                let id = match &m["id"] {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => continue,
+                };
+                let author = m["authors"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|a| a["name"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let slug = m["slug"].as_str().filter(|s| !s.is_empty());
+                let icon_url = m["logo"]["thumbnailUrl"]
+                    .as_str()
+                    .or_else(|| m["logo"]["url"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let page_url = match slug {
+                    Some(s) => format!("https://www.curseforge.com/minecraft/mc-mods/{s}"),
+                    None => format!("https://www.curseforge.com/minecraft/mc-mods/{id}"),
+                };
+                out.push(ModHit {
+                    source,
+                    project_id: id,
+                    title: m["name"].as_str().unwrap_or("").to_string(),
+                    author,
+                    description: m["summary"].as_str().unwrap_or("").to_string(),
+                    downloads: m["downloadCount"].as_u64().unwrap_or(0),
+                    icon_url,
+                    page_url,
+                });
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Fabric API ships inside the launcher, so it is never installed from a mod site.
+pub fn is_builtin(source: Source, project_id: &str) -> bool {
+    match source {
+        Source::Modrinth => project_id == "P7dR8mSH", // Fabric API
+        Source::CurseForge => project_id == "306612", // Fabric API
+    }
+}
+
+fn modrinth_resolve(client: &Client, project_id: &str) -> Result<(FileRef, Vec<Dep>), String> {
+    let loaders = "[\"fabric\"]";
+    let versions = format!("[\"{MC_VERSION}\"]");
+    let info = get_json(client, &format!("{MR_BASE}/project/{project_id}"), &[])?;
+    let title = info["title"]
+        .as_str()
+        .unwrap_or("Mod")
+        .to_string();
+    let slug = info["slug"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(project_id);
+    let icon_url = info["icon_url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let page_url = format!("https://modrinth.com/mod/{slug}");
+    let v = get_json(
+        client,
+        &format!("{MR_BASE}/project/{project_id}/version"),
+        &[("loaders", loaders), ("game_versions", versions.as_str())],
+    )?;
+    let arr = v.as_array().ok_or("Unexpected Modrinth answer.")?;
+    let ver = arr
+        .first()
+        .ok_or("This mod has no Fabric version for Minecraft 26.3.")?;
+    let files = ver["files"].as_array().ok_or("This mod version has no files.")?;
+    let f = files
+        .iter()
+        .find(|f| f["primary"].as_bool() == Some(true))
+        .or_else(|| files.first())
+        .ok_or("This mod version has no files.")?;
+    let file = FileRef {
+        title,
+        version: ver["version_number"].as_str().unwrap_or("").to_string(),
+        filename: f["filename"].as_str().unwrap_or("mod.jar").to_string(),
+        url: f["url"].as_str().ok_or("No download link for this mod.")?.to_string(),
+        sha1: f["hashes"]["sha1"].as_str().map(|s| s.to_string()),
+        icon_url,
+        page_url,
+    };
+    let mut deps = Vec::new();
+    for d in ver["dependencies"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        if d["dependency_type"].as_str() != Some("required") {
+            continue;
+        }
+        if let Some(pid) = d["project_id"].as_str() {
+            deps.push(Dep { project_id: pid.to_string() });
+        } else if let Some(vid) = d["version_id"].as_str() {
+            if let Ok(ver2) = get_json(client, &format!("{MR_BASE}/version/{vid}"), &[]) {
+                if let Some(pid) = ver2["project_id"].as_str() {
+                    deps.push(Dep { project_id: pid.to_string() });
+                }
+            }
+        }
+    }
+    Ok((file, deps))
+}
+
+fn cf_resolve(client: &Client, mod_id: &str) -> Result<(FileRef, Vec<Dep>), String> {
+    let info = get_json(client, &format!("{CF_BASE}/mods/{mod_id}"), &[])?;
+    let name = info["data"]["name"].as_str().unwrap_or("Mod").to_string();
+    let slug = info["data"]["slug"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(mod_id);
+    let page_url = info["data"]["links"]["websiteUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://www.curseforge.com/minecraft/mc-mods/{slug}"));
+    let icon_url = info["data"]["logo"]["thumbnailUrl"]
+        .as_str()
+        .or_else(|| info["data"]["logo"]["url"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let v = get_json(
+        client,
+        &format!("{CF_BASE}/mods/{mod_id}/files"),
+        &[("gameVersion", MC_VERSION), ("modLoaderType", "4"), ("pageSize", "10")],
+    )?;
+    let files = v["data"].as_array().ok_or("Unexpected CurseForge answer.")?;
+    let f = files
+        .first()
+        .ok_or("This mod has no Fabric version for Minecraft 26.3.")?;
+    let file_id = f["id"].as_i64().unwrap_or(0);
+    let mut url = f["downloadUrl"].as_str().unwrap_or("").to_string();
+    if url.is_empty() {
+        let d = get_json(client, &format!("{CF_BASE}/mods/{mod_id}/files/{file_id}/download-url"), &[])?;
+        url = d["data"].as_str().unwrap_or("").to_string();
+    }
+    if url.is_empty() {
+        return Err("CurseForge has no download link for this file.".to_string());
+    }
+    let sha1 = f["hashes"]
+        .as_array()
+        .and_then(|hs| hs.iter().find(|h| h["algo"].as_u64() == Some(1)))
+        .and_then(|h| h["value"].as_str())
+        .map(|s| s.to_string());
+    let mut deps = Vec::new();
+    for d in f["dependencies"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        if d["relationType"].as_u64() == Some(3) {
+            if let Some(mid) = d["modId"].as_u64() {
+                deps.push(Dep { project_id: mid.to_string() });
+            }
+        }
+    }
+    Ok((
+        FileRef {
+            title: name,
+            version: f["displayName"].as_str().unwrap_or("").to_string(),
+            filename: f["fileName"].as_str().unwrap_or("mod.jar").to_string(),
+            url,
+            sha1,
+            icon_url,
+            page_url,
+        },
+        deps,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_one(
+    client: &Client,
+    source: Source,
+    project_id: &str,
+    mods_dir: &Path,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<InstalledMod>,
+    warnings: &mut Vec<String>,
+    depth: u32,
+) -> Result<(), String> {
+    if depth > 6 || is_builtin(source, project_id) {
+        return Ok(());
+    }
+    if !seen.insert(format!("{}:{project_id}", source.key())) {
+        return Ok(());
+    }
+    let (file, deps) = match source {
+        Source::Modrinth => modrinth_resolve(client, project_id)?,
+        Source::CurseForge => cf_resolve(client, project_id)?,
+    };
+    let resp = client
+        .get(&file.url)
+        .send()
+        .map_err(|e| format!("Download failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let bytes = resp.bytes().map_err(|e| format!("Download failed: {e}"))?;
+    if let Some(want) = &file.sha1 {
+        let got = hex(&Sha1::digest(&bytes));
+        if &got != want {
+            return Err(format!("{}: the download was corrupted (hash mismatch).", file.filename));
+        }
+    }
+    fs::create_dir_all(mods_dir).map_err(|e| format!("Cannot create the mods folder: {e}"))?;
+    let path = mods_dir.join(&file.filename);
+    let tmp = path.with_extension("nyxpart");
+    fs::write(&tmp, &bytes).map_err(|e| format!("Cannot write {}: {e}", file.filename))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("Cannot save {}: {e}", file.filename))?;
+    out.push(InstalledMod {
+        title: file.title.clone(),
+        filename: file.filename.clone(),
+        source: source.key().to_string(),
+        project_id: project_id.to_string(),
+        version: file.version.clone(),
+        icon_url: file.icon_url.clone(),
+        page_url: file.page_url.clone(),
+    });
+    for dep in deps {
+        // A dependency that has no 26.3 build must not stop the main mod from installing,
+        // but the player is told about it.
+        if let Err(e) = install_one(
+            client,
+            source,
+            &dep.project_id,
+            mods_dir,
+            seen,
+            out,
+            warnings,
+            depth + 1,
+        ) {
+            warnings.push(format!("dependency {e}"));
+        }
+    }
+    Ok(())
+}
+
+/// Modrinth project, and how the file name starts when the player already added it by hand.
+pub const TUNING: [(&str, &str); 5] = [
+    ("AANobbMI", "sodium-fabric"),
+    ("gvQqBUqZ", "lithium"),
+    ("uXXizFIs", "ferritecore"),
+    ("NNAgCjsB", "entityculling"),
+    ("5ZwdcRci", "immediatelyfast"),
+];
+
+/// Adds the optimisation mods an instance does not have yet. Problems never stop the launch.
+pub fn tune(client: &Client, instance: &crate::launch::Instance, mods_dir: &Path) -> (Vec<InstalledMod>, Vec<String>) {
+    let files: Vec<String> = fs::read_dir(mods_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|f| f.file_name().to_string_lossy().to_lowercase())
+        .filter(|n| n.ends_with(".jar"))
+        .collect();
+    let (mut added, mut problems) = (Vec::new(), Vec::new());
+    for (project, prefix) in TUNING {
+        if instance.mods.iter().any(|m| m.project_id == project) || files.iter().any(|f| f.starts_with(prefix)) {
+            continue;
+        }
+        match install(client, Source::Modrinth, project, mods_dir) {
+            Ok(done) => added.extend(done.mods),
+            Err(e) => problems.push(format!("{prefix}: {e}")),
+        }
+    }
+    (added, problems)
+}
+
+pub struct InstallOutcome {
+    pub mods: Vec<InstalledMod>,
+    pub warnings: Vec<String>,
+}
+
+/// Install the newest Fabric 26.3 file of a project and its required dependencies.
+pub fn install(
+    client: &Client,
+    source: Source,
+    project_id: &str,
+    mods_dir: &Path,
+) -> Result<InstallOutcome, String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    install_one(
+        client,
+        source,
+        project_id,
+        mods_dir,
+        &mut seen,
+        &mut out,
+        &mut warnings,
+        0,
+    )?;
+    if out.is_empty() {
+        return Err("this mod is built into the launcher".to_string());
+    }
+    Ok(InstallOutcome {
+        mods: out,
+        warnings,
+    })
+}

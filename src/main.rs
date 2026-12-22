@@ -2747,7 +2747,9 @@ impl NyxApp {
             std::process::exit(0);
         }
         if at == 0 && page > 0 {
-            self.updates.found = std::env::var("NYX_SHOTS_UPDATE").ok();
+            if let Ok(version) = std::env::var("NYX_SHOTS_UPDATE") {
+                self.updates.found = Some(version);
+            }
             self.lock_started = true;
             self.lock_done = true;
             self.tab_anim = 0.0;

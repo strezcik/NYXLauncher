@@ -67,7 +67,7 @@ fn kept(dir: &Path, plus: bool, bundled: &str) -> Option<(String, Vec<u8>)> {
 }
 
 /// Debug builds can be pointed at a pretend GitHub.
-fn address(real: &str, test: &str) -> String {
+pub fn address(real: &str, test: &str) -> String {
     if cfg!(debug_assertions) {
         if let Ok(at) = std::env::var("NYX_FEED") {
             return format!("{at}/{test}");
@@ -76,7 +76,7 @@ fn address(real: &str, test: &str) -> String {
     real.to_string()
 }
 
-fn get(client: &Client, url: String, wait: u64) -> Result<reqwest::blocking::Response, String> {
+pub fn get(client: &Client, url: String, wait: u64) -> Result<reqwest::blocking::Response, String> {
     client
         .get(url)
         .timeout(Duration::from_secs(wait))
@@ -105,10 +105,23 @@ fn jar_version(name: &str) -> Option<Vec<u32>> {
     numbers(rest.strip_suffix(".jar")?)
 }
 
-/// Whether a mods folder holds a Nyx older than `latest`. An instance that never started has none, and Play brings the newest.
-pub fn outdated(mods: &Path, latest: &str) -> bool {
+/// Whether a mods folder holds a Nyx older than `latest`, or another build of that version. An instance that never started
+/// has none, and Play brings the newest.
+pub fn outdated(dir: &Path, mods: &Path, plus: bool, latest: &str) -> bool {
     let have = fs::read_dir(mods).into_iter().flatten().flatten().filter_map(|e| jar_version(e.file_name().to_str()?)).max();
-    have.is_some() && have < numbers(latest)
+    have.is_some() && (have < numbers(latest) || have == numbers(latest) && other_build(dir, mods, plus, latest))
+}
+
+/// shortcut: compares sizes, since this is asked every two seconds; compare checksums if two builds ever share one.
+fn other_build(dir: &Path, mods: &Path, plus: bool, version: &str) -> bool {
+    let size = |p: &Path| fs::metadata(p).map(|m| m.len()).ok();
+    let right = if version == NYX_VERSION {
+        Some(if plus { NYX_PLUS_JAR } else { NYX_JAR }.len() as u64)
+    } else {
+        size(&dir.join(asset_name(plus, version)))
+    };
+    let have = size(&mods.join(format!("{}-{version}.jar", edition(plus))));
+    have.is_some() && right.is_some() && have != right
 }
 
 /// Updates the Nyx of all these instances. One that fails doesn't stop the others.
@@ -233,11 +246,18 @@ mod tests {
                 let first = lines.next().unwrap().unwrap();
                 while lines.next().is_some_and(|l| !l.unwrap().is_empty()) {}
                 let (list, jar) = served.lock().unwrap().clone();
-                let out = if first.contains("/releases ") { list } else { jar.to_string() };
+                let out = if first.contains("/launcher ") {
+                    crate::update::tests::release()
+                } else if first.contains("/releases ") {
+                    list
+                } else {
+                    jar.to_string()
+                };
                 write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
             }
         });
         std::env::set_var("NYX_FEED", &at);
+        crate::update::tests::the_launcher_itself(&at);
         let root = std::env::temp_dir().join(format!("nyx-client-test-{}", std::process::id()));
         let (dir, mods) = (root.join("client"), root.join("mods"));
         fs::create_dir_all(&mods).unwrap();
@@ -291,7 +311,7 @@ mod tests {
             fs::create_dir_all(paths.mods_dir(i)).unwrap();
             fs::write(paths.mods_dir(i).join(jar), "old").unwrap();
         }
-        let old = |latest: &[String; 2]| list.iter().filter(|i| outdated(&paths.mods_dir(i), &latest[i.plus() as usize])).cloned().collect::<Vec<_>>();
+        let old = |latest: &[String; 2]| list.iter().filter(|i| outdated(&dir, &paths.mods_dir(i), i.plus(), &latest[i.plus() as usize])).cloned().collect::<Vec<_>>();
         let newest = latest(&web, &dir);
         assert_eq!(newest, ["99.0.0", "99.0.0"]);
         assert_eq!(old(&newest).len(), 2);
@@ -303,7 +323,15 @@ mod tests {
         // Without internet the newest one downloaded still counts, and a newer Nyx is never replaced.
         std::env::set_var("NYX_FEED", "http://127.0.0.1:1");
         assert_eq!(latest(&web, &dir), ["99.0.0", "99.0.0"]);
-        assert!(!outdated(&paths.mods_dir(&list[0]), "98.0.0"));
+        assert!(!outdated(&dir, &paths.mods_dir(&list[0]), false, "98.0.0"));
+        // Another build with the same version number is replaced as well.
+        fs::write(paths.mods_dir(&list[0]).join("NyxClient-99.0.0.jar"), "a test build").unwrap();
+        assert_eq!(old(&newest).len(), 1);
+        update_all(&web, &paths, &old(&newest), &|_| {}).unwrap_err();
+        assert!(old(&newest).is_empty());
+        fs::remove_file(paths.mods_dir(&list[0]).join("NyxClient-99.0.0.jar")).unwrap();
+        fs::write(paths.mods_dir(&list[0]).join(format!("NyxClient-{NYX_VERSION}.jar")), "a test build").unwrap();
+        assert!(outdated(&dir, &paths.mods_dir(&list[0]), false, NYX_VERSION));
 
         // A newer launcher brings a newer Nyx than the one kept here.
         assert_eq!(install_over(&web, &dir, &mods, false, "99.0.1", &|_| {}).unwrap().0, "99.0.1");

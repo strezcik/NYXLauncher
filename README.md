@@ -9,7 +9,7 @@ The launcher for [Nyx](https://github.com/strezcik/NYX-Client), a black and whit
 - Mods from Modrinth and CurseForge, searched inside the launcher.
 - Nyx keeps itself up to date: every time you press Play, a newer Nyx is fetched from GitHub and checked first.
 - When instances still have an old Nyx, a bar tells you how many, and one button updates them all.
-- A bar tells you when a new version of the launcher is out. Close it and it stays away until the next day.
+- A bar tells you when a new version of the launcher is out, and one click updates it. Close it and it stays away until the next day.
 
 You need Java 25 and a Microsoft account that owns Minecraft: Java Edition.
 

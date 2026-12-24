@@ -2678,7 +2678,7 @@ impl eframe::App for NyxApp {
         self.poll_skins();
         self.ensure_skins();
         self.poll_login();
-        self.poll_update();
+        self.poll_update(ctx);
         // Instant search: load top mods when the instance page opens, and search
         // a short moment after the player stops typing.
         if self.lock_done && self.tab == Tab::Instances && self.open_instance.is_some() {

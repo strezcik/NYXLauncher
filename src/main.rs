@@ -2,6 +2,7 @@
 #![allow(float_literal_f32_fallback)]
 
 mod auth;
+mod client;
 mod icon_shape;
 mod install;
 mod instance_ui;
@@ -2652,13 +2653,14 @@ impl eframe::App for NyxApp {
         [6.0 / 255.0, 6.0 / 255.0, 8.0 / 255.0, 1.0]
     }
 
-    /// Development only: with NYX_SHOTS_CLOSE set, picture mode presses the X of the update bar after the first page.
+    /// Development only: with NYX_SHOTS_CLOSE set, picture mode presses the X of the update bar after the first page, or its button when that is "go".
     #[cfg(debug_assertions)]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if std::env::var_os("NYX_SHOTS_CLOSE").is_none() {
+        let Ok(what) = std::env::var("NYX_SHOTS_CLOSE") else {
             return;
-        }
-        let pos = Pos2::new(ctx.screen_rect().right() - CONTENT_RIGHT_MARGIN - 22.0, TOP_BAR_H + 24.0);
+        };
+        let from_right = if what == "go" { 96.0 } else { 22.0 };
+        let pos = Pos2::new(ctx.screen_rect().right() - CONTENT_RIGHT_MARGIN - from_right, TOP_BAR_H + 24.0);
         let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         match ctx.cumulative_pass_nr() {
             285 => raw.events.push(egui::Event::PointerMoved(pos)),

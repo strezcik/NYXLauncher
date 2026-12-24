@@ -1,4 +1,4 @@
-//! Looks on GitHub for a newer launcher and shows a bar about it, once a day after it was closed.
+//! Looks on GitHub for a newer launcher and a newer Nyx and shows a bar about it. Closed, it stays away until the next day.
 
 use crate::launch::{self, LAUNCHER_NAME, LAUNCHER_VERSION};
 use crate::*;
@@ -12,11 +12,26 @@ const EVERY: Duration = Duration::from_secs(60 * 60);
 pub struct Updates {
     /// A version newer than this launcher.
     pub found: Option<String>,
-    rx: Option<Receiver<Option<String>>>,
+    rx: Option<Receiver<(Option<String>, [String; 2])>>,
     asked: Option<Instant>,
+    /// The newest Nyx and Nyx+; empty until the first check is through.
+    latest: [String; 2],
+    /// Instances with an older Nyx than that, by id.
+    old: Vec<String>,
+    counted: Option<Instant>,
+    job: Option<Receiver<Step>>,
+    /// Instances done, of how many.
+    progress: (usize, usize),
+    failed: Option<String>,
+    finished: Option<Instant>,
 }
 
-fn numbers(version: &str) -> Option<Vec<u32>> {
+enum Step {
+    Done(usize),
+    End(Result<(), String>),
+}
+
+pub fn numbers(version: &str) -> Option<Vec<u32>> {
     let n: Option<Vec<u32>> = version.trim_start_matches('v').split('.').map(|p| p.parse().ok()).collect();
     n.filter(|n| n.len() == 3)
 }
@@ -26,14 +41,17 @@ fn newer(tag: &str, current: &str) -> Option<String> {
     (numbers(tag)? > numbers(current)?).then(|| tag.trim_start_matches('v').to_string())
 }
 
-/// None as well when GitHub can't be reached: no reason to bother anyone.
-pub fn check(current: &str) -> Option<String> {
-    let client = reqwest::blocking::Client::builder()
+fn web() -> Option<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
         .user_agent(format!("{LAUNCHER_NAME}/{LAUNCHER_VERSION}"))
         .timeout(Duration::from_secs(15))
         .build()
-        .ok()?;
-    let release: serde_json::Value = client.get(LATEST).send().ok()?.error_for_status().ok()?.json().ok()?;
+        .ok()
+}
+
+/// None as well when GitHub can't be reached: no reason to bother anyone.
+pub fn check(current: &str) -> Option<String> {
+    let release: serde_json::Value = web()?.get(LATEST).send().ok()?.error_for_status().ok()?.json().ok()?;
     newer(release["tag_name"].as_str()?, current)
 }
 
@@ -41,15 +59,30 @@ fn today() -> String {
     chrono::Local::now().date_naive().to_string()
 }
 
+/// What the bar says about the instances with an old Nyx.
+fn old_title(n: usize) -> String {
+    if n == 1 {
+        "1 of your instances has an old version of Nyx".into()
+    } else {
+        format!("{n} of your instances have an old version of Nyx")
+    }
+}
+
 impl NyxApp {
     /// Asks at the start and then every hour, for launchers that stay open.
     pub fn poll_update(&mut self) {
         if let Some(rx) = &self.updates.rx {
             match rx.try_recv() {
-                Ok(found) => {
+                Ok((found, latest)) => {
                     // An hour without internet doesn't make the new version go away.
                     self.updates.found = found.or(self.updates.found.take());
+                    for (have, new) in self.updates.latest.iter_mut().zip(latest) {
+                        if numbers(&new) > numbers(have) {
+                            *have = new;
+                        }
+                    }
                     self.updates.rx = None;
+                    self.updates.counted = None;
                 }
                 Err(TryRecvError::Disconnected) => self.updates.rx = None,
                 Err(TryRecvError::Empty) => {}
@@ -59,28 +92,130 @@ impl NyxApp {
             let (tx, rx) = mpsc::channel();
             self.updates.rx = Some(rx);
             thread::spawn(move || {
-                let _ = tx.send(check(LAUNCHER_VERSION));
+                if let Some(web) = web() {
+                    let nyx = client::latest(&web, &launch::Paths::new().root.join("client"));
+                    let _ = tx.send((check(LAUNCHER_VERSION), nyx));
+                }
             });
+        }
+
+        while let Some(step) = self.updates.job.as_ref().map(|rx| rx.try_recv()) {
+            match step {
+                Ok(Step::Done(n)) => self.updates.progress.0 = n,
+                Err(TryRecvError::Empty) => break,
+                end => {
+                    self.updates.job = None;
+                    self.updates.counted = None;
+                    match end {
+                        Ok(Step::End(Ok(()))) => self.updates.finished = Some(Instant::now()),
+                        Ok(Step::End(Err(e))) => self.updates.failed = Some(e),
+                        _ => self.updates.failed = Some("Something went wrong".into()),
+                    }
+                }
+            }
+        }
+
+        // Play, new and deleted instances change this too, so it is simply looked up again.
+        if self.updates.job.is_none() && self.updates.counted.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.updates.counted = Some(Instant::now());
+            let paths = launch::Paths::new();
+            let latest = &self.updates.latest;
+            let old = |i: &&launch::Instance| client::outdated(&paths.mods_dir(i), &latest[i.plus() as usize]);
+            self.updates.old = self.settings.instances.iter().filter(old).map(|i| i.id.clone()).collect();
+            if self.updates.old.is_empty() {
+                self.updates.failed = None;
+            }
         }
     }
 
+    fn update_nyx(&mut self) {
+        self.updates.failed = None;
+        // The running game holds its Nyx open.
+        let list: Vec<_> = self
+            .settings
+            .instances
+            .iter()
+            .filter(|i| self.updates.old.contains(&i.id) && i.id != self.running_instance)
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            self.updates.failed = Some("Close Minecraft first, then try again.".into());
+            return;
+        }
+        self.updates.progress = (0, list.len());
+        let (tx, rx) = mpsc::channel();
+        self.updates.job = Some(rx);
+        thread::spawn(move || {
+            let result = web().ok_or("No connection".to_string()).and_then(|web| {
+                client::update_all(&web, &launch::Paths::new(), &list, &|n| {
+                    let _ = tx.send(Step::Done(n));
+                })
+            });
+            let _ = tx.send(Step::End(result));
+        });
+    }
+
     pub fn draw_update(&mut self, ctx: &egui::Context, ui: &mut Ui, full: Rect) {
-        let shown = self.updates.found.is_some() && self.settings.update_hidden != today();
+        let u = &self.updates;
+        let (busy, n) = (u.job.is_some(), u.old.len());
+        let finished = u.finished.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+        let shown = busy || finished || (n > 0 && self.settings.nyx_hidden != today());
+        let t = ctx.animate_bool_with_time(Id::new("nyx_bar"), shown, 0.25);
+        if t > 0.001 {
+            let (title, text, button) = if busy {
+                (format!("Updating Nyx, {} of {} done", u.progress.0, u.progress.1), "You can keep using the launcher.".to_string(), None)
+            } else if n > 0 {
+                match &u.failed {
+                    Some(why) => ("Update failed:".to_string(), why.clone(), Some("Try again")),
+                    None => (old_title(n), "Worlds and settings stay.".to_string(), Some("Update now")),
+                }
+            } else {
+                ("Nyx is up to date".to_string(), "Every instance has the newest version.".to_string(), None)
+            };
+            let (go, hide) = update_bar(ctx, ui, full, "nyx", t, &title, &text, button);
+            if go && shown {
+                self.update_nyx();
+            }
+            if hide && shown {
+                self.settings.nyx_hidden = today();
+                launch::save_settings(&self.settings);
+            }
+        }
+
+        // Both bars have the same place: the one about the launcher waits until the other is gone.
+        let shown = t <= 0.001 && self.updates.found.is_some() && self.settings.update_hidden != today();
         let t = ctx.animate_bool_with_time(Id::new("update_bar"), shown, 0.25);
         let Some(version) = self.updates.found.clone().filter(|_| t > 0.001) else {
             return;
         };
-        let bar = Rect::from_min_max(
-            Pos2::new(full.left() + CONTENT_LEFT, full.top() + TOP_BAR_H + 4.0),
-            Pos2::new(full.right() - CONTENT_RIGHT_MARGIN, full.top() + TOP_BAR_H + 44.0),
-        )
-        .translate(Vec2::new(0.0, -10.0 * (1.0 - t)));
-        let p = ui.painter().clone();
-        rect_paint(&p, bar, 12, with_alpha(PANEL, 0.94 * t), Some((1.0, wa(0.22 * t))));
-        let white = with_alpha(Color32::WHITE, t);
+        let title = format!("Nyx Launcher {version} is out");
+        let (go, hide) = update_bar(ctx, ui, full, "launcher", t, &title, "Download it and run it once, that's all.", Some("Download"));
+        if go && shown {
+            launch::open_url(DOWNLOAD);
+        }
+        if hide && shown {
+            self.settings.update_hidden = today();
+            launch::save_settings(&self.settings);
+        }
+    }
+}
 
+/// Returns whether the button and the X were pressed. Without a button there is no X either.
+#[allow(clippy::too_many_arguments)]
+fn update_bar(ctx: &egui::Context, ui: &mut Ui, full: Rect, id: &str, t: f32, title: &str, text: &str, button: Option<&str>) -> (bool, bool) {
+    let bar = Rect::from_min_max(
+        Pos2::new(full.left() + CONTENT_LEFT, full.top() + TOP_BAR_H + 4.0),
+        Pos2::new(full.right() - CONTENT_RIGHT_MARGIN, full.top() + TOP_BAR_H + 44.0),
+    )
+    .translate(Vec2::new(0.0, -10.0 * (1.0 - t)));
+    let p = ui.painter().clone();
+    rect_paint(&p, bar, 12, with_alpha(PANEL, 0.94 * t), Some((1.0, wa(0.22 * t))));
+    let mut right = bar.right();
+    let mut pressed = (false, false);
+
+    if let Some(label) = button {
         let x_rect = Rect::from_center_size(Pos2::new(bar.right() - 22.0, bar.center().y), Vec2::splat(30.0));
-        let x_id = Id::new("update_hide");
+        let x_id = Id::new((id, "hide"));
         let x = ui.interact(x_rect, x_id, Sense::click());
         x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Hide until tomorrow"));
         let xh = ctx.animate_bool_with_time(x_id.with("h"), x.hovered(), 0.12);
@@ -93,43 +228,36 @@ impl NyxApp {
         }
 
         let b_rect = Rect::from_min_size(Pos2::new(x_rect.left() - 108.0, bar.top() + 6.0), Vec2::new(98.0, 28.0));
-        let b_id = Id::new("update_get");
+        let b_id = Id::new((id, "go"));
         let b = ui.interact(b_rect, b_id, Sense::click());
-        b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Download"));
+        b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         let bh = ctx.animate_bool_with_time(b_id.with("h"), b.hovered(), 0.12);
         rect_paint(&p, b_rect, 9, with_alpha(lerp_c(SOFT, Color32::WHITE, bh), t), None);
-        p.text(b_rect.center(), Align2::CENTER_CENTER, "Download", body_med(13.5), with_alpha(BG, t));
+        p.text(b_rect.center(), Align2::CENTER_CENTER, label, body_med(13.5), with_alpha(BG, t));
 
-        let title = p.text(
-            Pos2::new(bar.left() + 16.0, bar.center().y),
-            Align2::LEFT_CENTER,
-            format!("Nyx Launcher {version} is out"),
-            body_med(14.5),
-            white,
-        );
-        p.text(
-            Pos2::new(title.right() + 12.0, bar.center().y),
-            Align2::LEFT_CENTER,
-            fit_text(&p, "Download it and run it once, that's all.", body(13.5), b_rect.left() - title.right() - 28.0),
-            body(13.5),
-            with_alpha(DIM, t),
-        );
-
-        if !shown {
-            return;
-        }
         if x.hovered() || b.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
-        x.clone().on_hover_text("Hide until tomorrow");
-        if b.clicked() {
-            launch::open_url(DOWNLOAD);
-        }
-        if x.clicked() {
-            self.settings.update_hidden = today();
-            launch::save_settings(&self.settings);
-        }
+        pressed = (b.clicked(), x.clicked());
+        x.on_hover_text("Hide until tomorrow");
+        right = b_rect.left();
     }
+
+    let title = p.text(
+        Pos2::new(bar.left() + 16.0, bar.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        body_med(14.5),
+        with_alpha(Color32::WHITE, t),
+    );
+    p.text(
+        Pos2::new(title.right() + 12.0, bar.center().y),
+        Align2::LEFT_CENTER,
+        fit_text(&p, text, body(13.5), right - title.right() - 28.0),
+        body(13.5),
+        with_alpha(DIM, t),
+    );
+    pressed
 }
 
 #[cfg(test)]

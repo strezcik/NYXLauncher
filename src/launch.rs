@@ -1,6 +1,7 @@
 //! The launcher engine: settings, accounts, instances, downloads, mod setup and starting the game.
 
 use crate::auth;
+use crate::client;
 use crate::market;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -29,12 +30,12 @@ const VERSION_MANIFEST_URL: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
 
-const NYX_JAR: &[u8] = include_bytes!("../assets/mods/NyxClient-0.1.0.jar");
-const NYX_PLUS_JAR: &[u8] = include_bytes!("../assets/mods/NyxClientPlus-0.1.0.jar");
-const FABRIC_API_JAR: &[u8] = include_bytes!("../assets/mods/fabric-api-0.169.4+26.3.jar");
+/// The Nyx inside this launcher. GitHub may have a newer one, see client.rs.
+pub const NYX_VERSION: &str = "0.2.0";
+pub const NYX_JAR: &[u8] = include_bytes!("../assets/mods/NyxClient-0.2.0.jar");
+pub const NYX_PLUS_JAR: &[u8] = include_bytes!("../assets/mods/NyxClientPlus-0.2.0.jar");
+pub const FABRIC_API_JAR: &[u8] = include_bytes!("../assets/mods/fabric-api-0.169.4+26.3.jar");
 
-pub const NYX_JAR_NAME: &str = "NyxClient-0.1.0.jar";
-pub const NYX_PLUS_JAR_NAME: &str = "NyxClientPlus-0.1.0.jar";
 pub const FABRIC_API_JAR_NAME: &str = "fabric-api-0.169.4+26.3.jar";
 
 pub const PUBLIC_SKIES: [(&str, &str); 8] = [
@@ -97,8 +98,12 @@ pub struct Instance {
 }
 
 impl Instance {
+    pub fn plus(&self) -> bool {
+        self.edition == "nyxplus"
+    }
+
     pub fn edition_label(&self) -> &'static str {
-        if self.edition == "nyxplus" {
+        if self.plus() {
             "Nyx+"
         } else {
             "Nyx"
@@ -121,6 +126,9 @@ pub struct Settings {
     /// The day the bar about a new launcher was closed; it comes back the day after.
     #[serde(default)]
     pub update_hidden: String,
+    /// The same for the bar about instances with an old Nyx.
+    #[serde(default)]
+    pub nyx_hidden: String,
     #[serde(default)]
     pub accounts: Vec<Account>,
     #[serde(default)]
@@ -136,6 +144,7 @@ impl Default for Settings {
             sky: "black-hole".to_string(),
             client_id: DEFAULT_CLIENT_ID.to_string(),
             update_hidden: String::new(),
+            nyx_hidden: String::new(),
             accounts: Vec::new(),
             instances: Vec::new(),
         }
@@ -184,7 +193,10 @@ impl Paths {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let root = base.join("NyxLauncher");
+        Self::at(&base.join("NyxLauncher"))
+    }
+
+    pub fn at(root: &Path) -> Self {
         let game = root.join("game");
         Paths {
             instances: root.join("instances"),
@@ -194,7 +206,7 @@ impl Paths {
             natives: root.join("natives"),
             logs: root.join("logs"),
             game,
-            root,
+            root: root.to_path_buf(),
         }
     }
 
@@ -862,25 +874,18 @@ fn run_job(
 
     // ---- Mods ----
     status("Installing Nyx…", 0.03);
-    let api_target = mods_dir.join(FABRIC_API_JAR_NAME);
-    write_if_different(&api_target, FABRIC_API_JAR)?;
-    let (keep_name, keep_bytes, other_name, edition_label) = if instance.edition == "nyxplus" {
-        (NYX_PLUS_JAR_NAME, NYX_PLUS_JAR, NYX_JAR_NAME, "Nyx+")
-    } else {
-        (NYX_JAR_NAME, NYX_JAR, NYX_PLUS_JAR_NAME, "Nyx")
-    };
-    let other = mods_dir.join(other_name);
-    if other.exists() {
-        let _ = fs::remove_file(&other);
+    let plus = instance.plus();
+    let (version, problem) = client::install(&client, &paths.root.join("client"), &mods_dir, plus, &|s| status(s, 0.03))?;
+    if let Some(p) = problem {
+        send_log(tx, &log, &format!("No Nyx update this time: {p}"));
     }
-    write_if_different(&mods_dir.join(keep_name), keep_bytes)?;
     // Drop records of mods whose file was removed by hand.
     for m in &instance.mods {
         if !mods_dir.join(&m.filename).exists() {
             send_log(tx, &log, &format!("Mod file missing: {}", m.title));
         }
     }
-    send_log(tx, &log, &format!("Installed {edition_label} and Fabric API"));
+    send_log(tx, &log, &format!("Installed Nyx{} {version} and Fabric API", if plus { "+" } else { "" }));
     if !instance.tuned {
         status("Adding optimisation mods…", 0.035);
         let (added, problems) = market::tune(&client, instance, &mods_dir);

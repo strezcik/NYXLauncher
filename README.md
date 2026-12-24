@@ -7,7 +7,9 @@ The launcher for [Nyx](https://github.com/strezcik/NYX-Client), a black and whit
 - Sign in with Microsoft, with as many accounts as you like. You type your password on Microsoft's own page, never in the launcher.
 - Instances with their own mods, memory and edition, Nyx or Nyx+.
 - Mods from Modrinth and CurseForge, searched inside the launcher.
-- A bar tells you when a new version is out. Close it and it stays away until the next day.
+- Nyx keeps itself up to date: every time you press Play, a newer Nyx is fetched from GitHub and checked first.
+- When instances still have an old Nyx, a bar tells you how many, and one button updates them all.
+- A bar tells you when a new version of the launcher is out. Close it and it stays away until the next day.
 
 You need Java 25 and a Microsoft account that owns Minecraft: Java Edition.
 
@@ -20,7 +22,7 @@ cargo build --release    # target/release/NyxLauncher.exe
 cargo test
 ```
 
-The two Nyx jars in `assets/mods` come from the client's repository.
+The two Nyx jars in `assets/mods` come from the client's repository. They are used when there is no newer one on GitHub or no internet; `NYX_VERSION` in `src/launch.rs` must match them.
 
 ## New version
 

@@ -203,8 +203,10 @@ impl NyxApp {
         let (tx, rx) = mpsc::channel();
         self.updates.job = Some(rx);
         thread::spawn(move || {
-            let result = web().ok_or("No connection".to_string()).and_then(|web| {
-                client::update_all(&web, &launch::Paths::new(), &list, &|n| {
+            let paths = launch::Paths::new();
+            let saved = list.iter().try_for_each(|i| worlds::back_up_all(&paths.game_dir(i), &|_| {}));
+            let result = saved.and_then(|_| web().ok_or("No connection".to_string())).and_then(|web| {
+                client::update_all(&web, &paths, &list, &|n| {
                     let _ = tx.send(Step::Done(n));
                 })
             });
@@ -265,7 +267,7 @@ impl NyxApp {
 
 /// Returns whether the button and the X were pressed. Without a button there is no X either.
 #[allow(clippy::too_many_arguments)]
-fn update_bar(ctx: &egui::Context, ui: &mut Ui, full: Rect, id: &str, t: f32, title: &str, text: &str, button: Option<&str>) -> (bool, bool) {
+pub fn update_bar(ctx: &egui::Context, ui: &mut Ui, full: Rect, id: &str, t: f32, title: &str, text: &str, button: Option<&str>) -> (bool, bool) {
     let bar = Rect::from_min_max(
         Pos2::new(full.left() + CONTENT_LEFT, full.top() + TOP_BAR_H + 4.0),
         Pos2::new(full.right() - CONTENT_RIGHT_MARGIN, full.top() + TOP_BAR_H + 44.0),
@@ -280,7 +282,7 @@ fn update_bar(ctx: &egui::Context, ui: &mut Ui, full: Rect, id: &str, t: f32, ti
         let x_rect = Rect::from_center_size(Pos2::new(bar.right() - 22.0, bar.center().y), Vec2::splat(30.0));
         let x_id = Id::new((id, "hide"));
         let x = ui.interact(x_rect, x_id, Sense::click());
-        x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Hide until tomorrow"));
+        x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, if id == "crash" { "Hide" } else { "Hide until tomorrow" }));
         let xh = ctx.animate_bool_with_time(x_id.with("h"), x.hovered(), 0.12);
         rect_paint(&p, x_rect, 9, wa(0.14 * xh * t), None);
         for s in [-1.0, 1.0] {
@@ -303,7 +305,7 @@ fn update_bar(ctx: &egui::Context, ui: &mut Ui, full: Rect, id: &str, t: f32, ti
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
         pressed = (b.clicked(), x.clicked());
-        x.on_hover_text("Hide until tomorrow");
+        x.on_hover_text(if id == "crash" { "Hide" } else { "Hide until tomorrow" });
         right = b_rect.left();
     }
 

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MR_BASE: &str = "https://api.modrinth.com/v2";
 const CF_BASE: &str = "https://api.curse.tools/v1";
@@ -18,6 +18,13 @@ pub enum Source {
 }
 
 impl Source {
+    pub fn of(key: &str) -> Source {
+        if key == Source::CurseForge.key() {
+            Source::CurseForge
+        } else {
+            Source::Modrinth
+        }
+    }
     pub fn key(self) -> &'static str {
         match self {
             Source::Modrinth => "modrinth",
@@ -331,6 +338,7 @@ fn install_one(
     source: Source,
     project_id: &str,
     mods_dir: &Path,
+    have: &[InstalledMod],
     seen: &mut HashSet<String>,
     out: &mut Vec<InstalledMod>,
     warnings: &mut Vec<String>,
@@ -346,6 +354,12 @@ fn install_one(
         Source::Modrinth => modrinth_resolve(client, project_id)?,
         Source::CurseForge => cf_resolve(client, project_id)?,
     };
+    if have.iter().any(|m| m.source == source.key() && m.project_id == project_id && m.version == file.version && m.filename == file.filename) {
+        return Ok(());
+    }
+    if file.filename.contains(['/', '\\', ':']) {
+        return Err(format!("{}: strange file name.", file.title));
+    }
     let resp = client
         .get(&file.url)
         .send()
@@ -381,6 +395,7 @@ fn install_one(
             source,
             &dep.project_id,
             mods_dir,
+            have,
             seen,
             out,
             warnings,
@@ -426,6 +441,99 @@ pub fn tune(client: &Client, instance: &crate::launch::Instance, mods_dir: &Path
 pub struct InstallOutcome {
     pub mods: Vec<InstalledMod>,
     pub warnings: Vec<String>,
+    /// What to tell the player instead of "Installed ...".
+    pub text: Option<String>,
+}
+
+/// The versions from before the last update, next to the mods folder.
+pub fn undo_dir(mods_dir: &Path) -> PathBuf {
+    mods_dir.with_file_name("nyx-undo")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Undo {
+    old: Vec<InstalledMod>,
+    new: Vec<InstalledMod>,
+}
+
+/// Brings every mod to its newest version. Nothing in the mods folder changes before all downloads are there.
+pub fn update(client: &Client, mods_dir: &Path, mods: &[InstalledMod], say: &dyn Fn(String)) -> Result<InstallOutcome, String> {
+    let stage = mods_dir.with_file_name("nyx-update");
+    let _ = fs::remove_dir_all(&stage);
+    let (mut seen, mut new, mut warnings) = (HashSet::new(), Vec::new(), Vec::new());
+    let on: Vec<&InstalledMod> = mods.iter().filter(|m| m.filename.ends_with(".jar")).collect();
+    for (i, m) in on.iter().enumerate() {
+        say(format!("Checking {} ({} of {})…", m.title, i + 1, on.len()));
+        let source = Source::of(&m.source);
+        if let Err(e) = install_one(client, source, &m.project_id, &stage, mods, &mut seen, &mut new, &mut warnings, 0) {
+            warnings.push(format!("{}: {e}", m.title));
+        }
+    }
+    if new.is_empty() {
+        let text = if warnings.is_empty() { "All mods are up to date." } else { "No updates." };
+        return Ok(InstallOutcome { mods: new, warnings, text: Some(text.into()) });
+    }
+    swap(mods_dir, &stage, mods, &new)?;
+    let text = format!("Updated {} mod{}.", new.len(), if new.len() == 1 { "" } else { "s" });
+    Ok(InstallOutcome { mods: new, warnings, text: Some(text) })
+}
+
+/// Every mod of a shared instance.
+pub fn install_all(client: &Client, list: &[(Source, String)], mods_dir: &Path, say: &dyn Fn(String)) -> InstallOutcome {
+    let (mut seen, mut mods, mut warnings) = (HashSet::new(), Vec::new(), Vec::new());
+    for (i, (source, id)) in list.iter().enumerate() {
+        say(format!("Getting mod {} of {}…", i + 1, list.len()));
+        if let Err(e) = install_one(client, *source, id, mods_dir, &[], &mut seen, &mut mods, &mut warnings, 0) {
+            warnings.push(e);
+        }
+    }
+    let text = format!("Got {} mod{}.", mods.len(), if mods.len() == 1 { "" } else { "s" });
+    InstallOutcome { mods, warnings, text: Some(text) }
+}
+
+fn swap(mods_dir: &Path, stage: &Path, mods: &[InstalledMod], new: &[InstalledMod]) -> Result<(), String> {
+    let undo = undo_dir(mods_dir);
+    let same = |a: &InstalledMod, b: &InstalledMod| a.source == b.source && a.project_id == b.project_id;
+    let old: Vec<InstalledMod> = mods.iter().filter(|m| new.iter().any(|n| same(m, n))).cloned().collect();
+    let moved = (|| {
+        let _ = fs::remove_dir_all(&undo);
+        fs::create_dir_all(&undo)?;
+        fs::write(undo.join("mods.json"), serde_json::to_vec(&Undo { old: old.clone(), new: new.to_vec() })?)?;
+        for m in &old {
+            fs::rename(mods_dir.join(&m.filename), undo.join(&m.filename))?;
+        }
+        for m in new {
+            fs::rename(stage.join(&m.filename), mods_dir.join(&m.filename))?;
+        }
+        Ok::<_, std::io::Error>(())
+    })();
+    let _ = fs::remove_dir_all(stage);
+    moved.map_err(|e| {
+        let _ = put_back(mods_dir);
+        format!("Nothing was updated: {e}")
+    })
+}
+
+/// Undoes the last update. Returns the mods that are back and the ones that are gone.
+pub fn put_back(mods_dir: &Path) -> Result<(Vec<InstalledMod>, Vec<InstalledMod>), String> {
+    let undo = undo_dir(mods_dir);
+    let text = fs::read(undo.join("mods.json")).map_err(|e| e.to_string())?;
+    let was: Undo = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    // First the old ones back in, so nothing is lost when a file can't be deleted.
+    for m in &was.old {
+        let from = undo.join(&m.filename);
+        if from.exists() {
+            fs::rename(from, mods_dir.join(&m.filename)).map_err(|e| e.to_string())?;
+        }
+    }
+    for m in was.new.iter().filter(|n| was.old.iter().all(|o| o.filename != n.filename)) {
+        let file = mods_dir.join(&m.filename);
+        if file.exists() {
+            fs::remove_file(file).map_err(|e| e.to_string())?;
+        }
+    }
+    let _ = fs::remove_dir_all(&undo);
+    Ok((was.old, was.new))
 }
 
 /// Install the newest Fabric 26.3 file of a project and its required dependencies.
@@ -443,6 +551,7 @@ pub fn install(
         source,
         project_id,
         mods_dir,
+        &[],
         &mut seen,
         &mut out,
         &mut warnings,
@@ -454,5 +563,69 @@ pub fn install(
     Ok(InstallOutcome {
         mods: out,
         warnings,
+        text: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(project: &str, file: &str) -> InstalledMod {
+        InstalledMod { title: project.into(), filename: file.into(), source: "modrinth".into(), project_id: project.into(), version: file.into(), icon_url: String::new(), page_url: String::new() }
+    }
+
+    #[test]
+    fn an_update_can_be_undone() {
+        let root = std::env::temp_dir().join(format!("nyx-undo-test-{}", std::process::id()));
+        let (mods, stage) = (root.join("mods"), root.join("nyx-update"));
+        let read = |f: &str| fs::read_to_string(mods.join(f)).ok();
+        let fill = |with: &[(&str, &str)]| {
+            fs::create_dir_all(&stage).unwrap();
+            for (f, text) in with {
+                fs::write(stage.join(f), text).unwrap();
+            }
+        };
+        fs::create_dir_all(&mods).unwrap();
+        for f in ["a1.jar", "same.jar", "hand.jar"] {
+            fs::write(mods.join(f), "old").unwrap();
+        }
+        let have = [entry("a", "a1.jar"), entry("s", "same.jar")];
+
+        // One gets a new name, one keeps it, one is a new dependency.
+        fill(&[("a2.jar", "new"), ("same.jar", "new"), ("lib.jar", "new")]);
+        swap(&mods, &stage, &have, &[entry("a", "a2.jar"), entry("s", "same.jar"), entry("l", "lib.jar")]).unwrap();
+        assert_eq!([read("a1.jar"), read("a2.jar"), read("same.jar"), read("hand.jar")], [None, Some("new".into()), Some("new".into()), Some("old".into())]);
+        let (back, gone) = put_back(&mods).unwrap();
+        assert_eq!((back.len(), gone.len()), (2, 3));
+        assert_eq!([read("a1.jar"), read("a2.jar"), read("same.jar"), read("lib.jar"), read("hand.jar")], [Some("old".into()), None, Some("old".into()), None, Some("old".into())]);
+        assert!(!undo_dir(&mods).exists() && !stage.exists());
+
+        // A download that is gone: everything stays as it was.
+        fill(&[("a2.jar", "new")]);
+        assert!(swap(&mods, &stage, &have, &[entry("a", "a2.jar"), entry("s", "same2.jar")]).is_err());
+        assert_eq!([read("a1.jar"), read("a2.jar"), read("same.jar")], [Some("old".into()), None, Some("old".into())]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Needs Modrinth: cargo test updates -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn updates_from_modrinth() {
+        let root = std::env::temp_dir().join(format!("nyx-update-test-{}", std::process::id()));
+        let mods = root.join("mods");
+        let client = new_client().unwrap();
+        let mut have = install(&client, Source::Modrinth, "gvQqBUqZ", &mods).unwrap().mods;
+        let right = have[0].filename.clone();
+        let none = update(&client, &mods, &have, &|_| {}).unwrap();
+        assert!(none.mods.is_empty(), "{:?}", none.text);
+        fs::rename(mods.join(&right), mods.join("lithium-old.jar")).unwrap();
+        have[0].filename = "lithium-old.jar".into();
+        have.push(entry("doesnotexist1234", "gone.jar"));
+        let some = update(&client, &mods, &have, &|s| println!("{s}")).unwrap();
+        println!("{:?} {:?}", some.text, some.warnings);
+        assert_eq!((some.mods.len(), some.warnings.len()), (1, 1));
+        assert!(mods.join(&right).exists() && !mods.join("lithium-old.jar").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

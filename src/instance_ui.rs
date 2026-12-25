@@ -1,7 +1,9 @@
 //! Instance overview and the per-instance page (settings + mod browser).
 
-use crate::launch::{self, Instance};
+use crate::{ghost_button, with_alpha};
+use crate::launch;
 use crate::market::{self, Source};
+use crate::share;
 use crate::{
     body, body_med, disp_semi, fit_text, fmt_count, lerp_c, paint_arrow, paint_arrow_left,
     paint_ext_icon, rect_paint, rr, wa, NyxApp, BG, DIM, ERR, LINE, SOFT,
@@ -30,13 +32,55 @@ impl NyxApp {
             disp_semi(40.0),
             Color32::WHITE,
         );
-        painter.text(
-            Pos2::new(cl, top + 160.0),
-            Align2::LEFT_CENTER,
-            "Open an instance to change its mods, memory and edition.",
-            body(16.0),
-            DIM,
-        );
+        let code_rect = Rect::from_min_size(Pos2::new(cr - 150.0 - 8.0 - 112.0, top + 106.0), Vec2::new(112.0, 38.0));
+        if ghost_button(ctx, ui, code_rect, Id::new("use_code"), if self.share_text.is_some() { "Cancel" } else { "Use a code" }, 14.0, true) {
+            self.share_text = if self.share_text.is_some() { None } else { Some(String::new()) };
+        }
+        if let Some(mut text) = self.share_text.take() {
+            let row = Rect::from_min_size(Pos2::new(cl, top + 150.0), Vec2::new(cw, 40.0));
+            rect_paint(&painter, row, 12, wa(0.06), Some((1.0, wa(0.3))));
+            let shared = share::read(&text);
+            let field = Rect::from_min_max(row.min + Vec2::new(14.0, 0.0), row.max - Vec2::new(if shared.is_some() { 330.0 } else { 220.0 }, 0.0));
+            let edit = ui.put(
+                field,
+                egui::TextEdit::singleline(&mut text)
+                    .frame(false)
+                    .font(body(14.0))
+                    .vertical_align(egui::Align::Center)
+                    .text_color(Color32::WHITE)
+                    .hint_text(egui::RichText::new("Paste the code of a shared instance").color(DIM)),
+            );
+            if text.is_empty() {
+                edit.request_focus();
+            }
+            let info = match &shared {
+                Some(s) => {
+                    let n = s.mods.len();
+                    let with = if s.setup.is_some() { " · with settings" } else { "" };
+                    format!("{} · {n} mod{}{with}", if s.plus { "Nyx+" } else { "Nyx" }, if n == 1 { "" } else { "s" })
+                }
+                None if text.is_empty() => "It starts with NYXI1".to_string(),
+                None => "This code isn't complete".to_string(),
+            };
+            let end = if shared.is_some() { 108.0 } else { 14.0 };
+            painter.text(Pos2::new(row.right() - end, row.center().y), Align2::RIGHT_CENTER, info, body(12.5), SOFT);
+            let add = Rect::from_min_size(Pos2::new(row.right() - 96.0, row.top() + 5.0), Vec2::new(90.0, 30.0));
+            match shared {
+                Some(s) if ghost_button(ctx, ui, add, Id::new("add_shared"), "Create", 13.0, self.install_rx.is_none()) => {
+                    self.add_shared(s);
+                    return;
+                }
+                _ => self.share_text = Some(text),
+            }
+        } else {
+            painter.text(
+                Pos2::new(cl, top + 160.0),
+                Align2::LEFT_CENTER,
+                "Open an instance to change its mods, memory and edition.",
+                body(16.0),
+                DIM,
+            );
+        }
 
         // New instance button.
         let new_rect =
@@ -77,30 +121,7 @@ impl NyxApp {
         );
         if new_resp.clicked() {
             let n = self.settings.instances.len() + 1;
-            let millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let id = format!("inst-{millis}");
-            let inst = Instance {
-                id: id.clone(),
-                name: format!("Instance {n}"),
-                memory_mb: 4096,
-                edition: "nyx".to_string(),
-                legacy: false,
-                mods: Vec::new(),
-                tuned: false,
-            };
-            self.settings.instances.push(inst);
-            self.settings.active_instance = id.clone();
-            launch::save_settings(&self.settings);
-            // Go straight into the new instance so its mods can be added at once.
-            self.open_instance = Some(id);
-            self.inst_name_editing.clear();
-            self.inst_name_buf.clear();
-            self.delete_confirm = None;
-            self.mod_msg = None;
-            self.tab_anim = 0.0;
+            self.new_instance(format!("Instance {n}"), "nyx", false);
             return;
         }
 
@@ -434,7 +455,7 @@ impl NyxApp {
                 self.settings.active_instance = inst_id.clone();
                 launch::save_settings(&self.settings);
             }
-            self.start_play();
+            self.start_play(None);
         }
 
         // Open folder.
@@ -474,6 +495,33 @@ impl NyxApp {
         );
         if oresp.clicked() {
             launch::open_folder(&launch::Paths::new().game_dir(&inst));
+        }
+
+        // Mods or worlds below.
+        for (i, label) in ["Mods", "Worlds"].into_iter().enumerate() {
+            let rect = Rect::from_min_size(Pos2::new(back_rect.right() + 14.0 + i as f32 * 78.0, top_y), Vec2::new(74.0, 36.0));
+            let id = Id::new(("inst_view", i));
+            let resp = ui.interact(rect, id, Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+            let on = self.worlds.open == (i == 1);
+            let hv = ctx.animate_bool_with_time(id.with("h"), resp.hovered() && !on, 0.15);
+            if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            rect_paint(&painter, rect, 11, if on { Color32::WHITE } else { wa(0.13 * hv) }, None);
+            painter.text(rect.center(), Align2::CENTER_CENTER, label, body_med(13.5), if on { BG } else { lerp_c(SOFT, Color32::WHITE, hv) });
+            if resp.clicked() && !on {
+                self.worlds.open = i == 1;
+            }
+        }
+
+        let share_rect = Rect::from_min_size(Pos2::new(of_rect.left() - 8.0 - 84.0, top_y), Vec2::new(84.0, 36.0));
+        let copied = self.shared_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+        if ghost_button(ctx, ui, share_rect, Id::new("inst_share"), if copied { "Copied" } else { "Share" }, 13.0, true) {
+            let (code, missing) = share::make(&launch::Paths::new(), &inst);
+            self.copy(code);
+            self.shared_at = Some(Instant::now());
+            self.note(format!("Code copied. {}", missing.unwrap_or("Your friend picks Use a code on the Instances page.".into())), false);
         }
 
         // ---- Instance name (edits the opened instance) ----
@@ -732,6 +780,10 @@ impl NyxApp {
         );
         rect_paint(&painter, left_panel, 16, wa(0.035), Some((1.0, wa(0.08))));
         rect_paint(&painter, right_panel, 16, wa(0.035), Some((1.0, wa(0.08))));
+        if self.worlds.open {
+            self.draw_worlds(ctx, ui, &inst, left_panel, right_panel);
+            return;
+        }
 
         // Start icon downloads for everything on this screen.
         let icon_urls: Vec<String> = self
@@ -749,18 +801,21 @@ impl NyxApp {
         painter.text(
             Pos2::new(left_panel.left() + 16.0, left_panel.top() + 21.0),
             Align2::LEFT_CENTER,
-            "INSTALLED MODS",
+            format!("INSTALLED MODS · {}", inst.mods.len()),
             body_med(11.0),
             DIM,
         );
-        painter.text(
-            Pos2::new(left_panel.right() - 16.0, left_panel.top() + 21.0),
-            Align2::RIGHT_CENTER,
-            format!("{}", inst.mods.len()),
-            body_med(11.5),
-            SOFT,
-        );
+        let free = !game_busy && self.install_rx.is_none();
+        let up_rect = Rect::from_min_size(Pos2::new(left_panel.right() - 10.0 - 78.0, left_panel.top() + 9.0), Vec2::new(78.0, 24.0));
+        if ghost_button(ctx, ui, up_rect, Id::new("mods_update"), "Update all", 11.5, free && !inst.mods.is_empty()) {
+            self.start_update_mods(&inst_id);
+        }
+        let undo_rect = Rect::from_min_size(Pos2::new(up_rect.left() - 6.0 - 52.0, up_rect.top()), Vec2::new(52.0, 24.0));
+        if market::undo_dir(&launch::Paths::new().mods_dir(&inst)).exists() && ghost_button(ctx, ui, undo_rect, Id::new("mods_undo"), "Undo", 11.5, free) {
+            self.undo_update(&inst_id);
+        }
         let mut do_remove: Option<(String, String)> = None;
+        let mut turn_on: Option<String> = None;
         let mut open_page: Option<String> = None;
         {
             let inner = Rect::from_min_max(
@@ -835,6 +890,7 @@ impl NyxApp {
                             Vec2::new(34.0, 34.0),
                         );
                         self.paint_mod_icon(p, irect, &m.icon_url, &m.title);
+                        let off = m.filename.ends_with(".disabled");
                         let has_page = !m.page_url.is_empty();
                         let btn_w = 54.0;
                         let rrect = Rect::from_min_size(
@@ -853,12 +909,12 @@ impl NyxApp {
                             Align2::LEFT_CENTER,
                             fit_text(p, &m.title, body_med(13.5), text_w),
                             body_med(13.5),
-                            Color32::WHITE,
+                            if off { DIM } else { Color32::WHITE },
                         );
                         p.text(
                             Pos2::new(text_x, card.top() + 41.0),
                             Align2::LEFT_CENTER,
-                            fit_text(p, &m.filename, body(10.5), text_w),
+                            fit_text(p, if off { "Turned off" } else { &m.filename }, body(10.5), text_w),
                             body(10.5),
                             DIM,
                         );
@@ -877,25 +933,29 @@ impl NyxApp {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
                         let p = ui.painter();
+                        // A mod that is turned off gets its way back in the same place.
+                        let red = if off { Color32::WHITE } else { ERR };
                         rect_paint(
                             p,
                             rrect,
                             8,
                             lerp_c(
                                 wa(0.04),
-                                Color32::from_rgba_unmultiplied(255, 110, 110, 55),
+                                with_alpha(red, 0.21),
                                 rhv.max(rpr * 0.8),
                             ),
-                            Some((1.0, lerp_c(wa(0.14), ERR, rhv))),
+                            Some((1.0, lerp_c(wa(0.14), red, rhv))),
                         );
                         p.text(
                             rrect.center(),
                             Align2::CENTER_CENTER,
-                            "Remove",
+                            if off { "Turn on" } else { "Remove" },
                             body(11.0),
-                            lerp_c(DIM, ERR, rhv),
+                            lerp_c(DIM, red, rhv),
                         );
-                        if rresp.clicked() {
+                        if rresp.clicked() && off {
+                            turn_on = Some(m.filename.clone());
+                        } else if rresp.clicked() {
                             do_remove = Some((m.filename.clone(), m.title.clone()));
                         }
                         // Open page button.
@@ -928,6 +988,11 @@ impl NyxApp {
                         }
                     }
                 });
+        }
+        if let Some(file) = turn_on {
+            if let Err(e) = self.switch_mod(&inst_id, &file, true) {
+                self.mod_msg = Some((format!("Could not turn it on: {e}"), true));
+            }
         }
         if let Some((filename, title)) = do_remove {
             if let Some(i) = self.settings.instance_mut(&inst_id) {

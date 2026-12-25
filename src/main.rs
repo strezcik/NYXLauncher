@@ -3,19 +3,25 @@
 
 mod auth;
 mod client;
+mod crash;
 mod icon_shape;
 mod install;
 mod instance_ui;
 mod launch;
 mod market;
+mod pictures;
+mod servers;
+mod share;
 mod update;
+mod worlds;
+mod worlds_ui;
 
 use chrono::{Datelike, Timelike};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
     Id, Margin, Painter, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, ViewportCommand,
 };
-use launch::{Account, Event, JavaInfo, Settings};
+use launch::{Account, Event, Instance, JavaInfo, Settings};
 use market::{ModHit, Source};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -59,6 +65,7 @@ const SKY_BYTES: [(&str, &[u8]); 8] = [
 enum Tab {
     Play,
     Instances,
+    Screenshots,
     Accounts,
     Settings,
     Logs,
@@ -111,7 +118,7 @@ struct NyxApp {
     mod_rx: Receiver<(u64, Result<Vec<ModHit>, String>)>,
     search_due: Option<Instant>,
     last_search: Option<(Source, String)>,
-    install_rx: Option<Receiver<Result<market::InstallOutcome, String>>>,
+    install_rx: Option<Receiver<ModStep>>,
     installing_title: String,
     install_target: String,
     mod_msg: Option<(String, bool)>,
@@ -142,9 +149,42 @@ struct NyxApp {
     open_instance: Option<String>,
     tab_anim: f32,
     updates: update::Updates,
+    crash: Option<crash::Crash>,
+    /// A message about something the player just did, which a list that loads must not wipe away.
+    note_until: Option<Instant>,
+    worlds: worlds_ui::WorldsPage,
+    pictures: pictures::Pictures,
+    /// The servers on the Play page, of which instance and when they were read.
+    quick: (String, Option<Instant>, Vec<servers::Server>),
+    shared_at: Option<Instant>,
+    /// The field for a code of a shared instance, while it is open.
+    share_text: Option<String>,
+}
+
+/// From the thread that installs or updates mods.
+enum ModStep {
+    Say(String),
+    End(Result<market::InstallOutcome, String>),
 }
 
 // ---------- Small helpers ----------
+
+/// A quiet button that turns white under the mouse. `on` false: only shown.
+fn ghost_button(ctx: &egui::Context, ui: &Ui, rect: Rect, id: Id, label: &str, size: f32, on: bool) -> bool {
+    let resp = ui.interact(rect, id, if on { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, on, label));
+    let h = ctx.animate_bool_with_time(id.with("h"), on && resp.hovered(), 0.15);
+    let p = ctx.animate_bool_with_time(id.with("p"), on && resp.is_pointer_button_down_on(), 0.06);
+    if on && resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let radius = (rect.height() * 0.31) as u8;
+    let fill = lerp_c(lerp_c(wa(0.05), Color32::WHITE, h), Color32::from_rgb(170, 170, 186), p);
+    rect_paint(ui.painter(), rect, radius, fill, Some((1.0, lerp_c(wa(0.16), Color32::WHITE, h))));
+    let color = if on { lerp_c(Color32::WHITE, BG, h) } else { wa(0.35) };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, body_med(size), color);
+    resp.clicked() && on
+}
 
 fn body(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("body".into()))
@@ -567,6 +607,13 @@ impl NyxApp {
             open_instance: None,
             tab_anim: 1.0,
             updates: update::Updates::default(),
+            crash: None,
+            note_until: None,
+            worlds: Default::default(),
+            pictures: Default::default(),
+            quick: Default::default(),
+            shared_at: None,
+            share_text: None,
         };
         app.spawn_java_lookup();
         app
@@ -594,6 +641,7 @@ impl NyxApp {
 
     fn poll_events(&mut self) {
         let mut end_job = false;
+        let mut look = false;
         if let Some(rx) = &self.job_rx {
             loop {
                 match rx.try_recv() {
@@ -628,8 +676,10 @@ impl NyxApp {
                     Ok(Event::Launched) => {
                         self.running = true;
                         self.frac = 1.0;
+                        look = true;
                     }
-                    Ok(Event::Exited(code)) => {
+                    Ok(Event::Exited(code, crash)) => {
+                        self.crash = crash;
                         launch::take_game_accounts(&mut self.settings);
                         self.running = false;
                         self.busy = false;
@@ -667,6 +717,9 @@ impl NyxApp {
         if end_job {
             self.job_rx = None;
         }
+        if look && self.java.is_none() {
+            self.spawn_java_lookup();
+        }
     }
 
     fn poll_mods(&mut self) {
@@ -683,7 +736,7 @@ impl NyxApp {
                     self.mod_results = hits;
                     if self.mod_results.is_empty() {
                         self.mod_msg = Some(("No mods found for Fabric 26.3.".to_string(), false));
-                    } else {
+                    } else if self.note_until.is_none_or(|t| t < Instant::now()) {
                         self.mod_msg = None;
                     }
                 }
@@ -701,7 +754,8 @@ impl NyxApp {
         if let Some(rx) = &self.install_rx {
             loop {
                 match rx.try_recv() {
-                    Ok(res) => {
+                    Ok(ModStep::Say(text)) => self.mod_msg = Some((text, false)),
+                    Ok(ModStep::End(res)) => {
                         install_done = Some(res);
                         end_install = true;
                         break;
@@ -747,6 +801,9 @@ impl NyxApp {
                     } else {
                         format!("Installed {title}.")
                     };
+                    if let Some(t) = outcome.text {
+                        text = t;
+                    }
                     if let Some(w) = outcome.warnings.first() {
                         text.push_str(&format!(" Note: {w}."));
                     }
@@ -809,8 +866,14 @@ impl NyxApp {
         }
     }
 
-    fn start_play(&mut self) {
+    fn start_play(&mut self, join: Option<String>) {
         if self.busy {
+            return;
+        }
+        // Not while its files are being changed.
+        let here = self.settings.active_instance.clone();
+        if self.worlds.working() || (self.install_rx.is_some() && self.install_target == here) {
+            self.status = "One moment, this instance is being changed. Then press Play again.".into();
             return;
         }
         if self.settings.account().is_none() {
@@ -823,6 +886,7 @@ impl NyxApp {
             return;
         };
         self.error = None;
+        self.crash = None;
         self.busy = true;
         self.running = false;
         self.running_instance = inst.id.clone();
@@ -831,7 +895,7 @@ impl NyxApp {
         self.log.clear();
         let (tx, rx) = mpsc::channel();
         self.job_rx = Some(rx);
-        launch::start_job(self.settings.clone(), inst, tx, true);
+        launch::start_job(self.settings.clone(), inst, join, tx, true);
     }
 
     fn start_search(&mut self, ctx: &egui::Context) {
@@ -839,7 +903,9 @@ impl NyxApp {
         self.mod_search_gen += 1;
         let gen = self.mod_search_gen;
         self.mod_searching = true;
-        self.mod_msg = None;
+        if self.note_until.is_none_or(|t| t < Instant::now()) {
+            self.mod_msg = None;
+        }
         let source = self.mod_source;
         let query = self.mod_query.trim().to_string();
         self.last_search = Some((source, query.clone()));
@@ -880,9 +946,191 @@ impl NyxApp {
                 let client = market::new_client()?;
                 market::install(&client, source, &project_id, &mods_dir)
             })();
-            let _ = tx.send(res);
+            let _ = tx.send(ModStep::End(res));
             ctx.request_repaint();
         });
+    }
+
+    fn start_update_mods(&mut self, inst_id: &str) {
+        let Some(inst) = self.settings.instances.iter().find(|i| i.id == inst_id).cloned() else {
+            return;
+        };
+        if self.install_rx.is_some() || (self.busy && self.running_instance == inst.id) {
+            return;
+        }
+        self.install_target = inst.id.clone();
+        self.mod_msg = Some(("Looking for updates…".into(), false));
+        let (tx, rx) = mpsc::channel();
+        self.install_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let say = |text: String| {
+                let _ = tx.send(ModStep::Say(text));
+                ctx.request_repaint();
+            };
+            let paths = launch::Paths::new();
+            let mods_dir = paths.mods_dir(&inst);
+            let res = worlds::back_up_all(&paths.game_dir(&inst), &say).and_then(|_| market::new_client()).and_then(|client| market::update(&client, &mods_dir, &inst.mods, &say));
+            let _ = tx.send(ModStep::End(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn new_instance(&mut self, name: String, edition: &str, tuned: bool) -> Instance {
+        let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let inst = Instance { id: format!("inst-{millis}"), name, memory_mb: 4096, edition: edition.into(), legacy: false, mods: Vec::new(), tuned };
+        self.settings.instances.push(inst.clone());
+        self.settings.active_instance = inst.id.clone();
+        launch::save_settings(&self.settings);
+        // Go straight into the new instance so its mods can be added at once.
+        self.open_instance = Some(inst.id.clone());
+        self.inst_name_editing.clear();
+        self.inst_name_buf.clear();
+        self.delete_confirm = None;
+        self.mod_msg = None;
+        self.worlds.open = false;
+        self.tab_anim = 0.0;
+        inst
+    }
+
+    fn add_shared(&mut self, shared: share::Shared) {
+        if self.install_rx.is_some() {
+            return;
+        }
+        let inst = self.new_instance("Shared instance".into(), if shared.plus { "nyxplus" } else { "nyx" }, true);
+        let paths = launch::Paths::new();
+        if let Some(Err(e)) = shared.setup.map(|s| share::leave_setup(&paths.game_dir(&inst), &s)) {
+            self.note(format!("The settings could not be saved: {e}"), true);
+        }
+        if shared.mods.is_empty() {
+            return;
+        }
+        self.install_target = inst.id.clone();
+        let (tx, rx) = mpsc::channel();
+        self.install_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let say = |text: String| {
+                let _ = tx.send(ModStep::Say(text));
+                ctx.request_repaint();
+            };
+            let res = market::new_client().map(|client| market::install_all(&client, &shared.mods, &paths.mods_dir(&inst), &say));
+            let _ = tx.send(ModStep::End(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn copy(&self, text: String) {
+        // The picture mode leaves the clipboard of the developer alone.
+        #[cfg(debug_assertions)]
+        if let Ok(dir) = std::env::var("NYX_SHOTS") {
+            let _ = fs::write(format!("{dir}/clipboard.txt"), text);
+            return;
+        }
+        self.ctx.copy_text(text);
+    }
+
+    fn note(&mut self, text: String, bad: bool) {
+        self.mod_msg = Some((text, bad));
+        self.note_until = Some(Instant::now() + Duration::from_secs(6));
+    }
+
+    fn undo_update(&mut self, inst_id: &str) {
+        if self.install_rx.is_some() || (self.busy && self.running_instance == inst_id) {
+            return;
+        }
+        let Some(inst) = self.settings.instance_mut(inst_id) else {
+            return;
+        };
+        let (text, bad) = match market::put_back(&launch::Paths::new().mods_dir(inst)) {
+            Ok((back, gone)) => {
+                inst.mods.retain(|m| back.iter().chain(&gone).all(|o| o.source != m.source || o.project_id != m.project_id));
+                let n = back.len();
+                inst.mods.extend(back);
+                launch::save_settings(&self.settings);
+                (format!("{n} mod{} back to the version before.", if n == 1 { " is" } else { "s are" }), false)
+            }
+            Err(e) => (format!("Could not undo the update: {e}"), true),
+        };
+        self.note(text, bad);
+    }
+
+    /// Fabric only loads files that end with .jar.
+    fn switch_mod(&mut self, inst_id: &str, file: &str, on: bool) -> Result<(), String> {
+        let to = if on { file.trim_end_matches(".disabled").to_string() } else { format!("{file}.disabled") };
+        let inst = self.settings.instance_mut(inst_id).ok_or("This instance is gone")?;
+        let dir = launch::Paths::new().mods_dir(inst);
+        fs::rename(dir.join(file), dir.join(&to)).map_err(|e| e.to_string())?;
+        if let Some(m) = inst.mods.iter_mut().find(|m| m.filename == file) {
+            m.filename = to;
+        }
+        launch::save_settings(&self.settings);
+        Ok(())
+    }
+
+    fn open_page_of(&mut self, inst_id: &str) {
+        self.tab = Tab::Instances;
+        self.open_instance = Some(inst_id.to_string());
+        self.tab_anim = 0.0;
+    }
+
+    fn fix_crash(&mut self, c: crash::Crash) {
+        use crash::Fix;
+        let id = c.instance;
+        match c.fix {
+            Fix::UpdateMods => {
+                self.open_page_of(&id);
+                self.start_update_mods(&id);
+            }
+            Fix::UndoUpdate => {
+                self.open_page_of(&id);
+                self.undo_update(&id);
+            }
+            Fix::Reinstall(file) => {
+                let found = self.settings.instance_mut(&id).and_then(|i| i.mods.iter().find(|m| m.filename == file).cloned());
+                if let Some(m) = found {
+                    let source = Source::of(&m.source);
+                    self.open_page_of(&id);
+                    self.start_install(&id, source, m.project_id, m.title);
+                }
+            }
+            Fix::TurnOff(file) => {
+                let done = self.switch_mod(&id, &file, false);
+                self.open_page_of(&id);
+                let (text, bad) = match done {
+                    Ok(()) => (format!("Turned off {file}. You can play again."), false),
+                    Err(e) => (format!("Could not turn it off: {e}"), true),
+                };
+                self.note(text, bad);
+            }
+            Fix::Memory(mb) => {
+                if let Some(i) = self.settings.instance_mut(&id) {
+                    i.memory_mb = mb;
+                }
+                launch::save_settings(&self.settings);
+                self.status = format!("This instance now uses {} GB. Press Play again.", mb / 1024);
+            }
+            Fix::Log => {
+                self.tab = Tab::Logs;
+                self.tab_anim = 0.0;
+            }
+        }
+    }
+
+    /// Returns whether the bar is there; the ones about updates wait for it.
+    fn draw_crash(&mut self, ctx: &egui::Context, ui: &mut Ui, full: Rect) -> bool {
+        let t = ctx.animate_bool_with_time(Id::new("crash_bar"), self.crash.is_some(), 0.25);
+        let Some(c) = self.crash.clone() else {
+            return false;
+        };
+        let (go, hide) = update::update_bar(ctx, ui, full, "crash", t, &c.title, &c.text, Some(&c.button()));
+        if go || hide {
+            self.crash = None;
+        }
+        if go {
+            self.fix_crash(c);
+        }
+        true
     }
 
     /// Start a download of a mod icon once. The texture is made when the bytes arrive.
@@ -1407,6 +1655,7 @@ impl NyxApp {
         let nav_items = [
             (Tab::Play, "Play"),
             (Tab::Instances, "Instances"),
+            (Tab::Screenshots, "Screenshots"),
             (Tab::Accounts, "Accounts"),
             (Tab::Settings, "Settings"),
             (Tab::Logs, "Logs"),
@@ -1523,11 +1772,14 @@ impl NyxApp {
                     self.draw_instances(ctx, ui, full, cl, cr, cw, h);
                 }
             }
+            Tab::Screenshots => self.draw_pictures(ctx, ui, full, cl, cr, cw, h),
             Tab::Accounts => self.draw_accounts(ctx, ui, full, cl, cr, cw, h),
             Tab::Settings => self.draw_settings(ctx, ui, full, cl, cr, cw),
             Tab::Logs => self.draw_logs(ctx, ui, full, cl, cr, cw, h),
         }
-        self.draw_update(ctx, ui, full);
+        if !self.draw_crash(ctx, ui, full) {
+            self.draw_update(ctx, ui, full);
+        }
         // Fade the new page in when switching tabs or opening an instance.
         if ease < 0.999 {
             let cover = Rect::from_min_max(
@@ -1612,7 +1864,15 @@ impl NyxApp {
 
         // Edition cards (edit the active instance).
         let cards_y = top + 206.0;
-        let card_h = 148.0;
+        // Servers to join right away share the place with the editions.
+        let id_now = inst.as_ref().map(|i| i.id.clone()).unwrap_or_default();
+        if self.quick.0 != id_now || self.quick.1.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+            let list = inst.as_ref().map(|i| servers::quick(&launch::Paths::new().game_dir(i), 4)).unwrap_or_default();
+            self.quick = (id_now, Some(Instant::now()), list);
+        }
+        let quick = self.quick.2.clone();
+        let squeeze = if quick.is_empty() { 0.0 } else { 14.0 };
+        let card_h = 148.0 - 3.0 * squeeze;
         let gap = 16.0;
         let card_w = (cw - gap) / 2.0;
         let current_edition = inst.as_ref().map(|i| i.edition.clone()).unwrap_or_default();
@@ -1649,28 +1909,28 @@ impl NyxApp {
             };
             rect_paint(&painter, rect, 18, fill, Some(stroke));
             painter.text(
-                Pos2::new(rect.left() + 22.0, rect.top() + 28.0),
+                Pos2::new(rect.left() + 22.0, rect.top() + 28.0 - squeeze * 0.6),
                 Align2::LEFT_CENTER,
                 *tag,
                 body_med(11.0),
                 if selected { SOFT } else { DIM },
             );
             painter.text(
-                Pos2::new(rect.left() + 22.0, rect.top() + 66.0),
+                Pos2::new(rect.left() + 22.0, rect.top() + 66.0 - squeeze * 1.6),
                 Align2::LEFT_CENTER,
                 *title,
                 disp_bold(30.0),
                 Color32::WHITE,
             );
             painter.text(
-                Pos2::new(rect.left() + 22.0, rect.top() + 102.0),
+                Pos2::new(rect.left() + 22.0, rect.top() + 102.0 - squeeze * 2.4),
                 Align2::LEFT_CENTER,
                 *line1,
                 body(14.0),
                 SOFT,
             );
             painter.text(
-                Pos2::new(rect.left() + 22.0, rect.top() + 122.0),
+                Pos2::new(rect.left() + 22.0, rect.top() + 122.0 - squeeze * 2.6),
                 Align2::LEFT_CENTER,
                 *line2,
                 body(14.0),
@@ -1691,6 +1951,29 @@ impl NyxApp {
                     inst_mut.edition = (*key).to_string();
                 }
                 launch::save_settings(&self.settings);
+            }
+        }
+
+        let n = quick.len().max(1) as f32;
+        for (i, s) in quick.iter().enumerate() {
+            let w = (cw - 10.0 * (n - 1.0)) / n;
+            let rect = Rect::from_min_size(Pos2::new(cl + (w + 10.0) * i as f32, cards_y + card_h + 14.0), Vec2::new(w, 44.0));
+            let id = Id::new(("quick_join", i));
+            let resp = ui.interact(rect, id, if self.busy { Sense::hover() } else { Sense::click() });
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !self.busy, format!("Join {}", s.name)));
+            let hv = ctx.animate_bool_with_time(id.with("h"), resp.hovered() && !self.busy, 0.15);
+            if resp.hovered() && !self.busy {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            rect_paint(&painter, rect, 13, wa(0.045 + 0.06 * hv), Some((1.0, lerp_c(wa(0.12), wa(0.5), hv))));
+            let text = |y: f32, t: &str, f: FontId, c: Color32| {
+                painter.text(Pos2::new(rect.left() + 14.0, rect.top() + y), Align2::LEFT_CENTER, fit_text(&painter, t, f.clone(), w - 46.0), f, c);
+            };
+            text(15.0, &s.name, body_med(13.5), if self.busy { DIM } else { Color32::WHITE });
+            text(31.0, &s.address, body(11.0), DIM);
+            paint_arrow(&painter, Pos2::new(rect.right() - 20.0 + 3.0 * hv, rect.center().y), 11.0, lerp_c(DIM, Color32::WHITE, hv));
+            if resp.clicked() && !self.busy {
+                self.start_play(Some(s.address.clone()));
             }
         }
 
@@ -1743,7 +2026,7 @@ impl NyxApp {
             );
         }
         if resp.clicked() && enabled {
-            self.start_play();
+            self.start_play(None);
         }
 
         // Progress bar and status.
@@ -1786,11 +2069,10 @@ impl NyxApp {
         let java_value = if let Some(j) = &self.java {
             format!("Java {}", j.major)
         } else if self.java_checked {
-            "Missing".to_string()
+            "Not yet".to_string()
         } else {
             "…".to_string()
         };
-        let java_bad = self.java_checked && self.java.is_none();
         let inst_value = inst
             .as_ref()
             .map(|i| i.name.clone())
@@ -1802,7 +2084,7 @@ impl NyxApp {
         let tiles: [(&str, String, bool); 4] = [
             ("MINECRAFT", launch::MC_VERSION.to_string(), false),
             ("INSTANCE", inst_value, false),
-            ("JAVA", java_value, java_bad),
+            ("JAVA", java_value, false),
             ("ACCOUNT", acc_value, acc_bad),
         ];
         for (i, (cap, val, bad)) in tiles.iter().enumerate() {
@@ -2376,7 +2658,7 @@ impl NyxApp {
         let hint = if let Some(j) = &self.java {
             format!("Found Java {} at {}", j.version, j.path)
         } else if self.java_checked {
-            "No Java 25 found. Install Java 25, or type the full path to java.exe.".to_string()
+            "No Java 25 on this PC. It is downloaded when you press Play.".to_string()
         } else {
             "Looking for Java 25…".to_string()
         };
@@ -2385,7 +2667,7 @@ impl NyxApp {
             Align2::LEFT_CENTER,
             fit_text(&painter, &hint, body(13.0), cw),
             body(13.0),
-            if self.java_checked && self.java.is_none() { ERR } else { DIM },
+            DIM,
         );
 
         // ---- Microsoft client ID ----
@@ -2656,6 +2938,24 @@ impl eframe::App for NyxApp {
     /// Development only: with NYX_SHOTS_CLOSE set, picture mode presses the X of the update bar after the first page, or its button when that is "go".
     #[cfg(debug_assertions)]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // NYX_SHOTS_CLICKS: frame:x:y,... presses there. Every page of the picture mode lasts 150 frames.
+        for click in std::env::var("NYX_SHOTS_CLICKS").unwrap_or_default().split(',') {
+            let n: Vec<u64> = click.split(':').filter_map(|v| v.parse().ok()).collect();
+            let [at, x, y] = n[..] else { continue };
+            let pos = Pos2::new(x as f32, y as f32);
+            let now = ctx.cumulative_pass_nr();
+            if now == at {
+                raw.events.push(egui::Event::PointerMoved(pos));
+            } else if now == at + 3 || now == at + 5 {
+                raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: now == at + 3, modifiers: Default::default() });
+            }
+        }
+        // NYX_SHOTS_PASTE: frame:text
+        if let Some((at, text)) = std::env::var("NYX_SHOTS_PASTE").unwrap_or_default().split_once(':') {
+            if at.parse() == Ok(ctx.cumulative_pass_nr()) {
+                raw.events.push(egui::Event::Paste(text.to_string()));
+            }
+        }
         let Ok(what) = std::env::var("NYX_SHOTS_CLOSE") else {
             return;
         };
@@ -2743,12 +3043,18 @@ impl NyxApp {
         }
         ctx.request_repaint();
         let n = ctx.cumulative_pass_nr();
-        let pages = ["lock", "play", "instances", "instance", "accounts", "settings", "logs"];
+        let wanted = std::env::var("NYX_SHOTS_PAGES").unwrap_or("lock,play,instances,instance,accounts,settings,logs".into());
+        let pages: Vec<&str> = wanted.split(',').collect();
         let (page, at) = ((n / 150) as usize, n % 150);
         if page >= pages.len() {
             std::process::exit(0);
         }
-        if at == 0 && page > 0 {
+        // "same" stays where the clicks went.
+        if at == 0 && pages[page] != "lock" && pages[page] != "same" {
+            if std::env::var_os("NYX_SHOTS_CRASH").is_some() {
+                let inst = self.settings.instances[0].clone();
+                self.crash = Some(crash::look(&launch::Paths::new(), &inst));
+            }
             if let Ok(version) = std::env::var("NYX_SHOTS_UPDATE") {
                 self.updates.found = Some(version);
             }
@@ -2761,6 +3067,7 @@ impl NyxApp {
                 "instances" | "instance" => Tab::Instances,
                 "accounts" => Tab::Accounts,
                 "settings" => Tab::Settings,
+                "screenshots" => Tab::Screenshots,
                 _ => Tab::Logs,
             };
             if pages[page] == "instance" {
@@ -2784,7 +3091,7 @@ fn run_prepare() -> ! {
         std::process::exit(1);
     };
     let (tx, rx) = mpsc::channel();
-    launch::start_job(settings, instance, tx.clone(), false);
+    launch::start_job(settings, instance, std::env::args().skip_while(|a| a != "--join").nth(1), tx.clone(), false);
     drop(tx);
     let mut failed = false;
     for ev in rx {

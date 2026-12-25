@@ -1,5 +1,6 @@
 //! The launcher engine: settings, accounts, instances, downloads, mod setup and starting the game.
 
+use crate::worlds;
 use crate::auth;
 use crate::client;
 use crate::market;
@@ -28,6 +29,9 @@ const FABRIC_PROFILE_URL: &str =
     "https://meta.fabricmc.net/v2/versions/loader/26.3/0.20.1/profile/json";
 const VERSION_MANIFEST_URL: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+const JAVA_LIST_URL: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
+/// Mojang's name for the Java that MC_VERSION runs on.
+const JAVA_COMPONENT: &str = "java-runtime-epsilon";
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
 
 /// The Nyx inside this launcher. GitHub may have a newer one, see client.rs.
@@ -370,7 +374,8 @@ pub enum Event {
     /// Optimisation mods were added to the instance; true when none is missing.
     Tuned(Vec<InstalledMod>, bool),
     Launched,
-    Exited(Option<i32>),
+    /// With what went wrong, when it did.
+    Exited(Option<i32>, Option<crate::crash::Crash>),
     Failed(String),
 }
 
@@ -382,13 +387,13 @@ pub struct JavaInfo {
 }
 
 #[cfg(windows)]
-fn hide_console(cmd: &mut Command) {
+pub fn hide_console(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000);
 }
 
 #[cfg(not(windows))]
-fn hide_console(_cmd: &mut Command) {}
+pub fn hide_console(_cmd: &mut Command) {}
 
 pub fn probe_java(path: &Path) -> Option<JavaInfo> {
     let mut cmd = Command::new(path);
@@ -451,6 +456,11 @@ pub fn find_java(preferred: &str) -> Option<JavaInfo> {
         }
     }
     cands.push(PathBuf::from("java"));
+    // Development only: a PC without Java.
+    if cfg!(debug_assertions) && std::env::var_os("NYX_NO_JAVA").is_some() {
+        cands.clear();
+    }
+    cands.push(java_exe(&Paths::new().root.join("java")));
     let found: Vec<JavaInfo> = thread::scope(|s| {
         let handles: Vec<_> = cands
             .into_iter()
@@ -465,6 +475,37 @@ pub fn find_java(preferred: &str) -> Option<JavaInfo> {
         .into_iter()
         .filter(|j| j.major >= 25)
         .max_by_key(|j| j.major)
+}
+
+fn java_exe(dir: &Path) -> PathBuf {
+    dir.join("bin").join("java.exe")
+}
+
+/// Downloads the Java that Mojang made for the game into `dir`. It only gets there when it is complete.
+fn fetch_java(client: &reqwest::blocking::Client, dir: &Path, tx: &Sender<Event>) -> Result<JavaInfo, String> {
+    let list = json_get(JAVA_LIST_URL, client)?;
+    let url = list["windows-x64"][JAVA_COMPONENT][0]["manifest"]["url"].as_str().ok_or("Mojang has no Java for this PC")?;
+    let manifest = json_get(url, client)?;
+    // What an interrupted download left there is used again.
+    let part = dir.with_extension("part");
+    let jobs = manifest["files"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, f)| {
+            let raw = &f["downloads"]["raw"];
+            Some(FileJob {
+                url: raw["url"].as_str()?.to_string(),
+                path: part.join(name),
+                sha1: Some(raw["sha1"].as_str()?.to_string()),
+                size: raw["size"].as_u64()?,
+            })
+        })
+        .collect();
+    download_all(client, jobs, 12, "Downloading Java", (0.0, 1.0), tx)?;
+    let _ = fs::remove_dir_all(dir);
+    fs::rename(&part, dir).map_err(|e| e.to_string())?;
+    probe_java(&java_exe(dir)).ok_or_else(|| "it does not start".to_string())
 }
 
 struct FileJob {
@@ -521,7 +562,7 @@ fn ensure_file(client: &reqwest::blocking::Client, job: &FileJob) -> Result<(), 
             if let Some(parent) = job.path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("{e}"))?;
             }
-            let tmp = job.path.with_extension("nyxpart");
+            let tmp = PathBuf::from(format!("{}.nyxpart", job.path.display()));
             fs::write(&tmp, &bytes).map_err(|e| format!("{e}"))?;
             fs::rename(&tmp, &job.path).map_err(|e| format!("{e}"))?;
             Ok(())
@@ -770,9 +811,10 @@ pub fn write_if_different(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
-pub fn start_job(settings: Settings, instance: Instance, tx: Sender<Event>, spawn_game: bool) {
+/// `join`: the address of a server to go to right away.
+pub fn start_job(settings: Settings, instance: Instance, join: Option<String>, tx: Sender<Event>, spawn_game: bool) {
     thread::spawn(move || {
-        if let Err(e) = run_job(&settings, &instance, &tx, spawn_game) {
+        if let Err(e) = run_job(&settings, &instance, join, &tx, spawn_game) {
             let _ = tx.send(Event::Log(format!("Error: {e}")));
             let _ = tx.send(Event::Failed(e));
         }
@@ -782,6 +824,7 @@ pub fn start_job(settings: Settings, instance: Instance, tx: Sender<Event>, spaw
 fn run_job(
     settings: &Settings,
     instance: &Instance,
+    join: Option<String>,
     tx: &Sender<Event>,
     spawn_game: bool,
 ) -> Result<(), String> {
@@ -819,24 +862,24 @@ fn run_job(
         });
     };
 
-    // ---- Java ----
-    status("Finding Java 25…", 0.01);
-    let java = find_java(&settings.java_path).ok_or_else(|| {
-        "Java 25 was not found. Install Java 25, or set the path to java.exe in Settings."
-            .to_string()
-    })?;
-    send_log(
-        tx,
-        &log,
-        &format!("Java {} ({}) at {}", java.version, java.major, java.path),
-    );
-
     let client = reqwest::blocking::Client::builder()
         .user_agent(format!("{LAUNCHER_NAME}/{LAUNCHER_VERSION}"))
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(900))
         .build()
         .map_err(|e| format!("Network error: {e}"))?;
+
+    // ---- Java ----
+    status("Finding Java 25…", 0.01);
+    let java = match find_java(&settings.java_path) {
+        Some(java) => java,
+        None => fetch_java(&client, &paths.root.join("java"), tx).map_err(|e| format!("Could not download Java 25: {e}"))?,
+    };
+    send_log(
+        tx,
+        &log,
+        &format!("Java {} ({}) at {}", java.version, java.major, java.path),
+    );
 
     // ---- Account ----
     status("Checking account…", 0.02);
@@ -871,6 +914,8 @@ fn run_job(
         let _ = tx.send(Event::AccountUpdated(account.clone()));
     }
     send_log(tx, &log, &format!("Account: {} ({})", account.name, account.uuid));
+
+    worlds::before_new_minecraft(&game_dir, MC_VERSION, &|s| status(&s, 0.03))?;
 
     // ---- Mods ----
     status("Installing Nyx…", 0.03);
@@ -1103,6 +1148,10 @@ fn run_job(
         collect_args(game, &map, &mut game_args);
     }
 
+    if let Some(address) = join {
+        game_args.extend(["--quickPlayMultiplayer".to_string(), address]);
+    }
+
     let main_class = fabric["mainClass"]
         .as_str()
         .unwrap_or("net.fabricmc.loader.impl.launch.knot.KnotClient");
@@ -1178,7 +1227,11 @@ fn run_job(
         let _ = r.join();
     }
     send_log(tx, &log, &format!("Minecraft closed (exit code {code:?})"));
-    let _ = tx.send(Event::Exited(code));
+    let crash = (code != Some(0)).then(|| crate::crash::look(&paths, instance));
+    if let Some(c) = &crash {
+        send_log(tx, &log, &format!("{}. {}", c.title, c.text));
+    }
+    let _ = tx.send(Event::Exited(code, crash));
     Ok(())
 }
 
@@ -1230,6 +1283,24 @@ mod tests {
             expires_at,
             skin_url: String::new(),
         }
+    }
+
+    /// Downloads 106 MB, so only when asked: cargo test java -- --ignored
+    #[test]
+    #[ignore]
+    fn java_arrives_and_starts() {
+        let dir = std::env::temp_dir().join(format!("nyx-java-test-{}", std::process::id())).join("java");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = reqwest::blocking::Client::new();
+        // Left over from a broken download: a damaged file is replaced.
+        fs::create_dir_all(dir.with_extension("part").join("bin")).unwrap();
+        fs::write(java_exe(&dir.with_extension("part")), "half").unwrap();
+        let java = fetch_java(&client, &dir, &tx).unwrap();
+        assert_eq!(java.major, 25);
+        assert!(!dir.with_extension("part").exists());
+        assert!(rx.try_iter().count() > 3);
+        println!("{java:?}");
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

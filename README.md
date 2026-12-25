@@ -6,12 +6,16 @@ The launcher for [Nyx](https://github.com/strezcik/NYX-Client), a black and whit
 
 - Sign in with Microsoft, with as many accounts as you like. You type your password on Microsoft's own page, never in the launcher.
 - Instances with their own mods, memory and edition, Nyx or Nyx+.
-- Mods from Modrinth and CurseForge, searched inside the launcher.
+- Mods from Modrinth and CurseForge, searched inside the launcher. One button updates them all, another one takes the update back.
+- When the game crashes, the launcher says why and offers a fix.
+- World backups, by hand and by themselves before updates of mods, Nyx or Minecraft.
+- Share an instance as a short code with its mods and Nyx settings.
+- Your favorite servers on the Play page, and the screenshots of all instances in one place.
 - Nyx keeps itself up to date: every time you press Play, a newer Nyx is fetched from GitHub and checked first.
 - When instances still have an old Nyx, a bar tells you how many, and one button updates them all.
 - A bar tells you when a new version of the launcher is out, and one click updates it. Close it and it stays away until the next day.
 
-You need Java 25 and a Microsoft account that owns Minecraft: Java Edition.
+You need a Microsoft account that owns Minecraft: Java Edition. Java 25 comes with it when your PC has none, straight from Mojang.
 
 ## Build
 

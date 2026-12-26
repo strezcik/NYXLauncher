@@ -1,6 +1,6 @@
 //! Mod browser and installer: Modrinth API v2 and CurseForge (through the Curse.Tools mirror).
 
-use crate::launch::{hex, InstalledMod, MC_VERSION};
+use crate::launch::{hex, InstalledMod};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
@@ -104,14 +104,14 @@ pub fn new_client() -> Result<Client, String> {
         .map_err(|e| format!("{e}"))
 }
 
-pub fn search(client: &Client, source: Source, query: &str) -> Result<Vec<ModHit>, String> {
+pub fn search(client: &Client, mc: &str, source: Source, query: &str) -> Result<Vec<ModHit>, String> {
     match source {
         Source::Modrinth => {
-            // Three groups means AND: a mod, on Fabric, with a 26.3 version.
+            // Three groups means AND: a mod, on Fabric, with a version for this Minecraft.
             let facets = json!([
                 ["project_type:mod"],
                 ["categories:fabric"],
-                [format!("versions:{MC_VERSION}")]
+                [format!("versions:{mc}")]
             ])
             .to_string();
             let q = query.trim();
@@ -153,7 +153,7 @@ pub fn search(client: &Client, source: Source, query: &str) -> Result<Vec<ModHit
             let mut q: Vec<(&str, &str)> = vec![
                 ("gameId", "432"),
                 ("classId", "6"),
-                ("gameVersion", MC_VERSION),
+                ("gameVersion", mc),
                 ("modLoaderType", "4"),
                 ("pageSize", "20"),
                 ("sortField", "2"),
@@ -210,9 +210,14 @@ pub fn is_builtin(source: Source, project_id: &str) -> bool {
     }
 }
 
-fn modrinth_resolve(client: &Client, project_id: &str) -> Result<(FileRef, Vec<Dep>), String> {
+/// Told apart from a site that can't be reached, see `change_minecraft`.
+fn no_version(mc: &str) -> String {
+    format!("This mod has no Fabric version for Minecraft {mc}.")
+}
+
+fn modrinth_resolve(client: &Client, mc: &str, project_id: &str) -> Result<(FileRef, Vec<Dep>), String> {
     let loaders = "[\"fabric\"]";
-    let versions = format!("[\"{MC_VERSION}\"]");
+    let versions = format!("[\"{mc}\"]");
     let info = get_json(client, &format!("{MR_BASE}/project/{project_id}"), &[])?;
     let title = info["title"]
         .as_str()
@@ -236,7 +241,7 @@ fn modrinth_resolve(client: &Client, project_id: &str) -> Result<(FileRef, Vec<D
     let arr = v.as_array().ok_or("Unexpected Modrinth answer.")?;
     let ver = arr
         .first()
-        .ok_or("This mod has no Fabric version for Minecraft 26.3.")?;
+        .ok_or_else(|| no_version(mc))?;
     let files = ver["files"].as_array().ok_or("This mod version has no files.")?;
     let f = files
         .iter()
@@ -270,7 +275,7 @@ fn modrinth_resolve(client: &Client, project_id: &str) -> Result<(FileRef, Vec<D
     Ok((file, deps))
 }
 
-fn cf_resolve(client: &Client, mod_id: &str) -> Result<(FileRef, Vec<Dep>), String> {
+fn cf_resolve(client: &Client, mc: &str, mod_id: &str) -> Result<(FileRef, Vec<Dep>), String> {
     let info = get_json(client, &format!("{CF_BASE}/mods/{mod_id}"), &[])?;
     let name = info["data"]["name"].as_str().unwrap_or("Mod").to_string();
     let slug = info["data"]["slug"]
@@ -290,12 +295,12 @@ fn cf_resolve(client: &Client, mod_id: &str) -> Result<(FileRef, Vec<Dep>), Stri
     let v = get_json(
         client,
         &format!("{CF_BASE}/mods/{mod_id}/files"),
-        &[("gameVersion", MC_VERSION), ("modLoaderType", "4"), ("pageSize", "10")],
+        &[("gameVersion", mc), ("modLoaderType", "4"), ("pageSize", "10")],
     )?;
     let files = v["data"].as_array().ok_or("Unexpected CurseForge answer.")?;
     let f = files
         .first()
-        .ok_or("This mod has no Fabric version for Minecraft 26.3.")?;
+        .ok_or_else(|| no_version(mc))?;
     let file_id = f["id"].as_i64().unwrap_or(0);
     let mut url = f["downloadUrl"].as_str().unwrap_or("").to_string();
     if url.is_empty() {
@@ -335,6 +340,7 @@ fn cf_resolve(client: &Client, mod_id: &str) -> Result<(FileRef, Vec<Dep>), Stri
 #[allow(clippy::too_many_arguments)]
 fn install_one(
     client: &Client,
+    mc: &str,
     source: Source,
     project_id: &str,
     mods_dir: &Path,
@@ -351,8 +357,8 @@ fn install_one(
         return Ok(());
     }
     let (file, deps) = match source {
-        Source::Modrinth => modrinth_resolve(client, project_id)?,
-        Source::CurseForge => cf_resolve(client, project_id)?,
+        Source::Modrinth => modrinth_resolve(client, mc, project_id)?,
+        Source::CurseForge => cf_resolve(client, mc, project_id)?,
     };
     if have.iter().any(|m| m.source == source.key() && m.project_id == project_id && m.version == file.version && m.filename == file.filename) {
         return Ok(());
@@ -388,10 +394,11 @@ fn install_one(
         page_url: file.page_url.clone(),
     });
     for dep in deps {
-        // A dependency that has no 26.3 build must not stop the main mod from installing,
+        // A dependency that has no fitting version must not stop the main mod from installing,
         // but the player is told about it.
         if let Err(e) = install_one(
             client,
+            mc,
             source,
             &dep.project_id,
             mods_dir,
@@ -430,7 +437,7 @@ pub fn tune(client: &Client, instance: &crate::launch::Instance, mods_dir: &Path
         if instance.mods.iter().any(|m| m.project_id == project) || files.iter().any(|f| f.starts_with(prefix)) {
             continue;
         }
-        match install(client, Source::Modrinth, project, mods_dir) {
+        match install(client, &instance.minecraft, Source::Modrinth, project, mods_dir) {
             Ok(done) => added.extend(done.mods),
             Err(e) => problems.push(format!("{prefix}: {e}")),
         }
@@ -443,6 +450,8 @@ pub struct InstallOutcome {
     pub warnings: Vec<String>,
     /// What to tell the player instead of "Installed ...".
     pub text: Option<String>,
+    /// The Minecraft the instance is on now, and the mods that are turned off because they have no version for it.
+    pub moved: Option<(String, Vec<String>)>,
 }
 
 /// The versions from before the last update, next to the mods folder.
@@ -457,7 +466,7 @@ struct Undo {
 }
 
 /// Brings every mod to its newest version. Nothing in the mods folder changes before all downloads are there.
-pub fn update(client: &Client, mods_dir: &Path, mods: &[InstalledMod], say: &dyn Fn(String)) -> Result<InstallOutcome, String> {
+pub fn update(client: &Client, mc: &str, mods_dir: &Path, mods: &[InstalledMod], say: &dyn Fn(String)) -> Result<InstallOutcome, String> {
     let stage = mods_dir.with_file_name("nyx-update");
     let _ = fs::remove_dir_all(&stage);
     let (mut seen, mut new, mut warnings) = (HashSet::new(), Vec::new(), Vec::new());
@@ -465,30 +474,65 @@ pub fn update(client: &Client, mods_dir: &Path, mods: &[InstalledMod], say: &dyn
     for (i, m) in on.iter().enumerate() {
         say(format!("Checking {} ({} of {})…", m.title, i + 1, on.len()));
         let source = Source::of(&m.source);
-        if let Err(e) = install_one(client, source, &m.project_id, &stage, mods, &mut seen, &mut new, &mut warnings, 0) {
+        if let Err(e) = install_one(client, mc, source, &m.project_id, &stage, mods, &mut seen, &mut new, &mut warnings, 0) {
             warnings.push(format!("{}: {e}", m.title));
         }
     }
     if new.is_empty() {
         let text = if warnings.is_empty() { "All mods are up to date." } else { "No updates." };
-        return Ok(InstallOutcome { mods: new, warnings, text: Some(text.into()) });
+        return Ok(InstallOutcome { mods: new, warnings, text: Some(text.into()), moved: None });
     }
     swap(mods_dir, &stage, mods, &new)?;
     let text = format!("Updated {} mod{}.", new.len(), if new.len() == 1 { "" } else { "s" });
-    Ok(InstallOutcome { mods: new, warnings, text: Some(text) })
+    Ok(InstallOutcome { mods: new, warnings, text: Some(text), moved: None })
+}
+
+/// Swaps every mod for its version for another Minecraft. When a site can't be reached nothing changes.
+pub fn change_minecraft(client: &Client, mc: &str, mods_dir: &Path, mods: &[InstalledMod], say: &dyn Fn(String)) -> Result<InstallOutcome, String> {
+    let stage = mods_dir.with_file_name("nyx-update");
+    let _ = fs::remove_dir_all(&stage);
+    let (mut seen, mut new, mut warnings, mut off) = (HashSet::new(), Vec::new(), Vec::new(), Vec::new());
+    let on: Vec<&InstalledMod> = mods.iter().filter(|m| m.filename.ends_with(".jar")).collect();
+    for (i, m) in on.iter().enumerate() {
+        say(format!("Getting {} for Minecraft {mc} ({} of {})…", m.title, i + 1, on.len()));
+        match install_one(client, mc, Source::of(&m.source), &m.project_id, &stage, mods, &mut seen, &mut new, &mut warnings, 0) {
+            Err(e) if e == no_version(mc) => off.push(*m),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("{}: {e}", m.title));
+            }
+            Ok(()) => {}
+        }
+    }
+    swap(mods_dir, &stage, mods, &new)?;
+    // Undo would bring back mods for the other Minecraft.
+    let _ = fs::remove_dir_all(undo_dir(mods_dir));
+    let mut turned_off = Vec::new();
+    for m in &off {
+        let file = mods_dir.join(&m.filename);
+        if file.exists() && fs::rename(&file, mods_dir.join(format!("{}.disabled", m.filename))).is_ok() {
+            turned_off.push(m.filename.clone());
+        }
+    }
+    let mut text = format!("This instance is on Minecraft {mc} now.");
+    if !off.is_empty() {
+        let names: Vec<&str> = off.iter().map(|m| m.title.as_str()).collect();
+        text.push_str(&format!(" Turned off, no version for it: {}.", names.join(", ")));
+    }
+    Ok(InstallOutcome { mods: new, warnings, text: Some(text), moved: Some((mc.to_string(), turned_off)) })
 }
 
 /// Every mod of a shared instance.
-pub fn install_all(client: &Client, list: &[(Source, String)], mods_dir: &Path, say: &dyn Fn(String)) -> InstallOutcome {
+pub fn install_all(client: &Client, mc: &str, list: &[(Source, String)], mods_dir: &Path, say: &dyn Fn(String)) -> InstallOutcome {
     let (mut seen, mut mods, mut warnings) = (HashSet::new(), Vec::new(), Vec::new());
     for (i, (source, id)) in list.iter().enumerate() {
         say(format!("Getting mod {} of {}…", i + 1, list.len()));
-        if let Err(e) = install_one(client, *source, id, mods_dir, &[], &mut seen, &mut mods, &mut warnings, 0) {
+        if let Err(e) = install_one(client, mc, *source, id, mods_dir, &[], &mut seen, &mut mods, &mut warnings, 0) {
             warnings.push(e);
         }
     }
     let text = format!("Got {} mod{}.", mods.len(), if mods.len() == 1 { "" } else { "s" });
-    InstallOutcome { mods, warnings, text: Some(text) }
+    InstallOutcome { mods, warnings, text: Some(text), moved: None }
 }
 
 fn swap(mods_dir: &Path, stage: &Path, mods: &[InstalledMod], new: &[InstalledMod]) -> Result<(), String> {
@@ -536,9 +580,10 @@ pub fn put_back(mods_dir: &Path) -> Result<(Vec<InstalledMod>, Vec<InstalledMod>
     Ok((was.old, was.new))
 }
 
-/// Install the newest Fabric 26.3 file of a project and its required dependencies.
+/// Install the newest file of a project for this Minecraft and its required dependencies.
 pub fn install(
     client: &Client,
+    mc: &str,
     source: Source,
     project_id: &str,
     mods_dir: &Path,
@@ -548,6 +593,7 @@ pub fn install(
     let mut warnings = Vec::new();
     install_one(
         client,
+        mc,
         source,
         project_id,
         mods_dir,
@@ -564,6 +610,7 @@ pub fn install(
         mods: out,
         warnings,
         text: None,
+        moved: None,
     })
 }
 
@@ -615,17 +662,33 @@ mod tests {
         let root = std::env::temp_dir().join(format!("nyx-update-test-{}", std::process::id()));
         let mods = root.join("mods");
         let client = new_client().unwrap();
-        let mut have = install(&client, Source::Modrinth, "gvQqBUqZ", &mods).unwrap().mods;
+        let mut have = install(&client, "26.3", Source::Modrinth, "gvQqBUqZ", &mods).unwrap().mods;
         let right = have[0].filename.clone();
-        let none = update(&client, &mods, &have, &|_| {}).unwrap();
+        let none = update(&client, "26.3", &mods, &have, &|_| {}).unwrap();
         assert!(none.mods.is_empty(), "{:?}", none.text);
         fs::rename(mods.join(&right), mods.join("lithium-old.jar")).unwrap();
         have[0].filename = "lithium-old.jar".into();
         have.push(entry("doesnotexist1234", "gone.jar"));
-        let some = update(&client, &mods, &have, &|s| println!("{s}")).unwrap();
+        let some = update(&client, "26.3", &mods, &have, &|s| println!("{s}")).unwrap();
         println!("{:?} {:?}", some.text, some.warnings);
         assert_eq!((some.mods.len(), some.warnings.len()), (1, 1));
         assert!(mods.join(&right).exists() && !mods.join("lithium-old.jar").exists());
+
+        // Another Minecraft: its own file. One that was there before Nyx and never got a version: turned off.
+        have = some.mods;
+        let old = entry("9s6osm5g", "cloth.jar");
+        for f in ["cloth.jar"] {
+            fs::write(mods.join(f), "x").unwrap();
+        }
+        have.push(old);
+        let there = change_minecraft(&client, "1.21.11", &mods, &have, &|s| println!("{s}")).unwrap();
+        println!("{:?} {:?} {:?}", there.text, there.warnings, there.moved);
+        assert!(there.mods.iter().any(|m| m.project_id == "gvQqBUqZ" && m.filename != right && mods.join(&m.filename).exists()));
+        assert!(!mods.join(&right).exists() && !undo_dir(&mods).exists());
+        let none = change_minecraft(&client, "1.0", &mods, &there.mods, &|_| {}).unwrap();
+        let (mc, off) = none.moved.unwrap();
+        assert_eq!((mc.as_str(), off.len(), none.mods.len()), ("1.0", there.mods.len(), 0));
+        assert!(off.iter().all(|f| mods.join(format!("{f}.disabled")).exists() && !mods.join(f).exists()));
         fs::remove_dir_all(root).unwrap();
     }
 }

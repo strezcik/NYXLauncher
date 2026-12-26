@@ -76,7 +76,7 @@ impl NyxApp {
             painter.text(
                 Pos2::new(cl, top + 160.0),
                 Align2::LEFT_CENTER,
-                "Open an instance to change its mods, memory and edition.",
+                "Open an instance to change its mods, memory and Minecraft version.",
                 body(16.0),
                 DIM,
             );
@@ -121,7 +121,7 @@ impl NyxApp {
         );
         if new_resp.clicked() {
             let n = self.settings.instances.len() + 1;
-            self.new_instance(format!("Instance {n}"), "nyx", false);
+            self.new_instance(format!("Instance {n}"), "nyx", launch::GAMES[0].0, false);
             return;
         }
 
@@ -148,11 +148,11 @@ impl NyxApp {
                         i.id.clone(),
                         i.name.clone(),
                         format!(
-                            "{} · {} mod{} · {:.1} GB",
+                            "{} {} · {} mod{}",
                             i.edition_label(),
+                            i.minecraft,
                             i.mods.len(),
-                            if i.mods.len() == 1 { "" } else { "s" },
-                            i.memory_mb as f32 / 1024.0
+                            if i.mods.len() == 1 { "" } else { "s" }
                         ),
                         i.id == self.settings.active_instance,
                     )
@@ -714,9 +714,17 @@ impl NyxApp {
             launch::save_settings(&self.settings);
         }
 
+        // Minecraft version.
+        let mc_rect = Rect::from_min_size(Pos2::new(chips_x - 14.0 - 92.0, cy2 - 15.0), Vec2::new(92.0, 30.0));
+        painter.text(Pos2::new(mc_rect.left(), my), Align2::LEFT_CENTER, "MINECRAFT", body_med(10.5), DIM);
+        let can_change = !game_busy && self.install_rx.is_none();
+        if let Some(version) = version_picker(ctx, ui, mc_rect, &inst.minecraft, can_change) {
+            self.change_minecraft(&inst_id, version);
+        }
+
         // Memory slider.
         let mem_x = mx0;
-        let mem_w = (chips_x - 16.0 - mem_x).max(80.0);
+        let mem_w = (mc_rect.left() - 16.0 - mem_x).max(80.0);
         painter.text(
             Pos2::new(mem_x, my),
             Align2::LEFT_CENTER,
@@ -1126,14 +1134,14 @@ impl NyxApp {
             );
         } else {
             let hint = if self.mod_query.trim().is_empty() {
-                "Top mods for Fabric 26.3. Click a mod to open its page."
+                format!("Top mods for Fabric {}. Click a mod to open its page.", inst.minecraft)
             } else {
-                "Click a mod to open its page in your browser."
+                "Click a mod to open its page in your browser.".to_string()
             };
             painter.text(
                 Pos2::new(rpx + 4.0, info_y),
                 Align2::LEFT_CENTER,
-                fit_text(&painter, hint, body(11.5), rpw - 8.0),
+                fit_text(&painter, &hint, body(11.5), rpw - 8.0),
                 body(11.5),
                 wa(0.42),
             );
@@ -1161,13 +1169,13 @@ impl NyxApp {
                     let row_w = ui.available_width();
                     if results.is_empty() {
                         let text = if self.mod_searching {
-                            "Loading mods…"
+                            "Loading mods…".to_string()
                         } else if self.mod_msg.is_some() {
-                            ""
+                            String::new()
                         } else if self.mod_query.trim().is_empty() {
-                            "No top mods to show. Check your internet connection."
+                            "No top mods to show. Check your internet connection.".to_string()
                         } else {
-                            "No mods found for Fabric 26.3."
+                            format!("No mods found for Fabric {}.", inst.minecraft)
                         };
                         if !text.is_empty() {
                             ui.add_space(8.0);
@@ -1378,4 +1386,58 @@ impl NyxApp {
             launch::open_url(&url);
         }
     }
+}
+
+/// A button with the version on it that opens the list of all versions. Returns the one that was picked.
+fn version_picker(ctx: &egui::Context, ui: &Ui, rect: Rect, now: &str, on: bool) -> Option<&'static str> {
+    let id = Id::new("inst_minecraft");
+    let resp = ui.interact(rect, id, if on { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, on, format!("Minecraft {now}")));
+    let mut open = on && ctx.data(|d| d.get_temp(id).unwrap_or(false));
+    let h = ctx.animate_bool_with_time(id.with("h"), on && (resp.hovered() || open), 0.15);
+    let t = ctx.animate_bool_with_time(id.with("o"), open, 0.14);
+    if on && resp.hovered() {
+        ctx.set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let color = if on { lerp_c(SOFT, Color32::WHITE, h) } else { wa(0.35) };
+    rect_paint(ui.painter(), rect, 10, wa(0.07 + 0.07 * h), None);
+    ui.painter().text(Pos2::new(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, now, body_med(13.0), color);
+    let tip = Pos2::new(rect.right() - 15.0, rect.center().y + 2.0 - 4.0 * t);
+    let arm = 4.0 - 8.0 * t;
+    ui.painter().line(vec![tip + Vec2::new(-4.0, -arm), tip, tip + Vec2::new(4.0, -arm)], Stroke::new(1.5, color));
+
+    let mut picked = None;
+    if t > 0.001 {
+        let row = 30.0;
+        let list = Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() + 6.0 - 6.0 * (1.0 - t)), Vec2::new(rect.width(), row * launch::GAMES.len() as f32 + 8.0));
+        egui::Area::new(id.with("list")).order(egui::Order::Foreground).fixed_pos(list.min).show(ctx, |ui| {
+            ui.set_opacity(t);
+            ui.allocate_rect(list, Sense::click());
+            rect_paint(ui.painter(), list, 12, Color32::from_rgb(20, 20, 24), Some((1.0, wa(0.14))));
+            for (i, (version, _)) in launch::GAMES.iter().enumerate() {
+                let r = Rect::from_min_size(list.min + Vec2::new(4.0, 4.0 + row * i as f32), Vec2::new(list.width() - 8.0, row));
+                let rid = id.with(*version);
+                let rr = ui.interact(r, rid, if open { Sense::click() } else { Sense::hover() });
+                rr.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, *version == now, *version));
+                let selected = *version == now;
+                let rh = ctx.animate_bool_with_time(rid.with("h"), rr.hovered() && !selected, 0.12);
+                if rr.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                rect_paint(ui.painter(), r, 9, if selected { Color32::WHITE } else { wa(0.09 * rh) }, None);
+                ui.painter().text(Pos2::new(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, *version, body_med(13.0), if selected { BG } else { lerp_c(SOFT, Color32::WHITE, rh) });
+                if rr.clicked() {
+                    open = false;
+                    picked = (!selected).then_some(*version);
+                }
+            }
+        });
+        let away = ctx.input(|i| i.key_pressed(egui::Key::Escape) || (i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !list.contains(p) && !rect.contains(p))));
+        open &= !away;
+    }
+    if resp.clicked() {
+        open = !open;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, open));
+    picked
 }

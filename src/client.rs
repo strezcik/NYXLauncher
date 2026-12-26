@@ -1,10 +1,11 @@
 //! Which Nyx to install: the newest one from GitHub, else the newest one downloaded before,
 //! else the one inside this launcher. Without internet the game still starts.
 
-use crate::launch::{hex, write_if_different, Instance, Paths, FABRIC_API_JAR, FABRIC_API_JAR_NAME, MC_VERSION, NYX_JAR, NYX_PLUS_JAR, NYX_VERSION};
+use crate::launch::{hex, write_if_different, builds, Build, Instance, Paths, NYX_VERSION};
 use crate::update::numbers;
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -22,8 +23,8 @@ fn edition(plus: bool) -> &'static str {
 }
 
 /// Releases carry the Minecraft version in the file name, so an old launcher never gets a Nyx for a newer game.
-fn asset_name(plus: bool, version: &str) -> String {
-    format!("{}-{version}+{MC_VERSION}.jar", edition(plus))
+fn asset_name(plus: bool, version: &str, game: &str) -> String {
+    format!("{}-{version}+{game}.jar", edition(plus))
 }
 
 struct Release {
@@ -33,7 +34,7 @@ struct Release {
 }
 
 /// The newest release after `current` that has this edition for this Minecraft, with a checksum.
-fn newest(releases: &serde_json::Value, plus: bool, current: &str) -> Option<Release> {
+fn newest(releases: &serde_json::Value, plus: bool, game: &str, current: &str) -> Option<Release> {
     let current = numbers(current)?;
     releases
         .as_array()?
@@ -43,7 +44,7 @@ fn newest(releases: &serde_json::Value, plus: bool, current: &str) -> Option<Rel
             let tag = r["tag_name"].as_str()?;
             let n = numbers(tag).filter(|n| *n > current)?;
             let version = tag.trim_start_matches('v').to_string();
-            let name = asset_name(plus, &version);
+            let name = asset_name(plus, &version, game);
             let asset = r["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(name.as_str()))?;
             let sha256 = asset["digest"].as_str()?.strip_prefix("sha256:")?.to_lowercase();
             Some((n, Release { version, tag: tag.to_string(), sha256 }))
@@ -53,8 +54,8 @@ fn newest(releases: &serde_json::Value, plus: bool, current: &str) -> Option<Rel
 }
 
 /// The newest jar in the folder that is newer than the bundled one. Only checked files get there.
-fn kept(dir: &Path, plus: bool, bundled: &str) -> Option<(String, Vec<u8>)> {
-    let end = format!("+{MC_VERSION}.jar");
+fn kept(dir: &Path, plus: bool, game: &str, bundled: &str) -> Option<(String, Vec<u8>)> {
+    let end = format!("+{game}.jar");
     let start = format!("{}-", edition(plus));
     let version = fs::read_dir(dir)
         .ok()?
@@ -62,7 +63,7 @@ fn kept(dir: &Path, plus: bool, bundled: &str) -> Option<(String, Vec<u8>)> {
         .filter_map(|e| Some(e.file_name().to_str()?.strip_prefix(&start)?.strip_suffix(&end)?.to_string()))
         .filter(|v| numbers(v) > numbers(bundled))
         .max_by_key(|v| numbers(v))?;
-    let bytes = fs::read(dir.join(asset_name(plus, &version))).ok()?;
+    let bytes = fs::read(dir.join(asset_name(plus, &version, game))).ok()?;
     Some((version, bytes))
 }
 
@@ -89,14 +90,18 @@ fn releases(client: &Client) -> Result<serde_json::Value, String> {
     get(client, address(RELEASES, "releases"), 6)?.json().map_err(|e| e.without_url().to_string())
 }
 
-/// The newest version there is of Nyx and of Nyx+: on GitHub, downloaded before, or inside this launcher.
-pub fn latest(client: &Client, dir: &Path) -> [String; 2] {
+/// The newest version there is of a Nyx, by the start and the end of its file name.
+pub type Latest = HashMap<(bool, &'static str), String>;
+
+/// On GitHub, downloaded before, or inside this launcher.
+pub fn latest(client: &Client, dir: &Path) -> Latest {
     let releases = releases(client).unwrap_or_default();
-    [false, true].map(|plus| {
-        let online = newest(&releases, plus, NYX_VERSION).map(|r| r.version);
-        let here = kept(dir, plus, NYX_VERSION).map(|(v, _)| v);
+    let of = |plus, game| {
+        let online = newest(&releases, plus, game, NYX_VERSION).map(|r| r.version);
+        let here = kept(dir, plus, game, NYX_VERSION).map(|(v, _)| v);
         online.into_iter().chain(here).max_by_key(|v| numbers(v)).unwrap_or_else(|| NYX_VERSION.to_string())
-    })
+    };
+    builds().iter().flat_map(|b| [false, true].map(|plus| ((plus, b.label), of(plus, b.label)))).collect()
 }
 
 /// The version in the name of a Nyx jar of either edition.
@@ -105,20 +110,23 @@ fn jar_version(name: &str) -> Option<Vec<u32>> {
     numbers(rest.strip_suffix(".jar")?)
 }
 
-/// Whether a mods folder holds a Nyx older than `latest`, or another build of that version. An instance that never started
+/// Whether an instance has a Nyx older than the latest, or another build of that version. One that never started
 /// has none, and Play brings the newest.
-pub fn outdated(dir: &Path, mods: &Path, plus: bool, latest: &str) -> bool {
+pub fn outdated(dir: &Path, mods: &Path, inst: &Instance, latest: &Latest) -> bool {
+    let Some(latest) = latest.get(&(inst.plus(), inst.build().label)) else {
+        return false;
+    };
     let have = fs::read_dir(mods).into_iter().flatten().flatten().filter_map(|e| jar_version(e.file_name().to_str()?)).max();
-    have.is_some() && (have < numbers(latest) || have == numbers(latest) && other_build(dir, mods, plus, latest))
+    have.is_some() && (have < numbers(latest) || have == numbers(latest) && other_build(dir, mods, inst.plus(), inst.build(), latest))
 }
 
 /// shortcut: compares sizes, since this is asked every two seconds; compare checksums if two builds ever share one.
-fn other_build(dir: &Path, mods: &Path, plus: bool, version: &str) -> bool {
+fn other_build(dir: &Path, mods: &Path, plus: bool, build: &Build, version: &str) -> bool {
     let size = |p: &Path| fs::metadata(p).map(|m| m.len()).ok();
     let right = if version == NYX_VERSION {
-        Some(if plus { NYX_PLUS_JAR } else { NYX_JAR }.len() as u64)
+        Some(build.nyx[plus as usize].len() as u64)
     } else {
-        size(&dir.join(asset_name(plus, version)))
+        size(&dir.join(asset_name(plus, version, build.label)))
     };
     let have = size(&mods.join(format!("{}-{version}.jar", edition(plus))));
     have.is_some() && right.is_some() && have != right
@@ -129,25 +137,24 @@ pub fn update_all(client: &Client, paths: &Paths, instances: &[Instance], done: 
     let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = paths.root.join("client");
     let mut problem = Ok(());
-    for plus in [false, true] {
-        if instances.iter().any(|i| i.plus() == plus) {
-            // A version downloaded earlier is still put in when GitHub can't be reached.
-            problem = problem.and(update(client, &dir, plus, NYX_VERSION, &|_| {}));
-        }
+    let kinds: HashSet<_> = instances.iter().map(|i| (i.plus(), i.build().label)).collect();
+    for (plus, game) in kinds {
+        // A version downloaded earlier is still put in when GitHub can't be reached.
+        problem = problem.and(update(client, &dir, plus, game, NYX_VERSION, &|_| {}));
     }
     for (n, i) in instances.iter().enumerate() {
-        problem = problem.and(place(&dir, &paths.mods_dir(i), i.plus(), NYX_VERSION).map(|_| ()).map_err(|e| format!("{}: {e}", i.name)));
+        problem = problem.and(place(&dir, &paths.mods_dir(i), i.plus(), i.build(), NYX_VERSION).map(|_| ()).map_err(|e| format!("{}: {e}", i.name)));
         done(n + 1);
     }
     problem
 }
 
-fn update(client: &Client, dir: &Path, plus: bool, bundled: &str, say: &dyn Fn(&str)) -> Result<(), String> {
+fn update(client: &Client, dir: &Path, plus: bool, game: &str, bundled: &str, say: &dyn Fn(&str)) -> Result<(), String> {
     let releases = releases(client)?;
-    let Some(new) = newest(&releases, plus, bundled) else {
+    let Some(new) = newest(&releases, plus, game, bundled) else {
         return Ok(());
     };
-    let name = asset_name(plus, &new.version);
+    let name = asset_name(plus, &new.version, game);
     let file = dir.join(&name);
     let good = |bytes: &[u8]| hex(&Sha256::digest(bytes)) == new.sha256;
     if fs::read(&file).is_ok_and(|b| good(&b)) {
@@ -165,10 +172,10 @@ fn update(client: &Client, dir: &Path, plus: bool, bundled: &str, say: &dyn Fn(&
     let part = file.with_extension("nyxpart");
     fs::create_dir_all(dir).and_then(|_| fs::write(&part, &bytes)).and_then(|_| fs::rename(&part, &file)).map_err(|e| e.to_string())?;
     // Older downloads of this edition are never used again.
-    let start = format!("{}-", edition(plus));
+    let (start, end) = (format!("{}-", edition(plus)), format!("+{game}.jar"));
     for old in fs::read_dir(dir).into_iter().flatten().flatten() {
         let n = old.file_name();
-        if n.to_str().is_some_and(|n| n.starts_with(&start) && n != name) {
+        if n.to_str().is_some_and(|n| n.starts_with(&start) && n.ends_with(&end) && n != name) {
             let _ = fs::remove_file(old.path());
         }
     }
@@ -176,21 +183,37 @@ fn update(client: &Client, dir: &Path, plus: bool, bundled: &str, say: &dyn Fn(&
 }
 
 /// Puts Fabric API and one edition of Nyx into the mods folder. Returns the Nyx version, and why there was no update if that failed.
-pub fn install(client: &Client, dir: &Path, mods: &Path, plus: bool, say: &dyn Fn(&str)) -> Result<(String, Option<String>), String> {
+pub fn install(client: &Client, dir: &Path, mods: &Path, plus: bool, build: &Build, say: &dyn Fn(&str)) -> Result<(String, Option<String>), String> {
     let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
-    install_over(client, dir, mods, plus, NYX_VERSION, say)
+    install_over(client, dir, mods, plus, build, NYX_VERSION, say)
 }
 
-fn install_over(client: &Client, dir: &Path, mods: &Path, plus: bool, bundled: &str, say: &dyn Fn(&str)) -> Result<(String, Option<String>), String> {
-    let problem = update(client, dir, plus, bundled, say).err();
-    Ok((place(dir, mods, plus, bundled)?, problem))
+fn install_over(client: &Client, dir: &Path, mods: &Path, plus: bool, build: &Build, bundled: &str, say: &dyn Fn(&str)) -> Result<(String, Option<String>), String> {
+    let problem = update(client, dir, plus, build.label, bundled, say).err();
+    Ok((place(dir, mods, plus, build, bundled)?, problem))
+}
+
+/// After an instance moved to another Minecraft: its Nyx and Fabric API. One that never started gets them with Play.
+pub fn follow(paths: &Paths, inst: &Instance) -> Result<(), String> {
+    let _one = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mods = paths.mods_dir(inst);
+    if mods.is_dir() {
+        place(&paths.root.join("client"), &mods, inst.plus(), inst.build(), NYX_VERSION)?;
+    }
+    Ok(())
 }
 
 /// Swaps the Nyx in a mods folder for the newest one on this PC. Returns its version.
-fn place(dir: &Path, mods: &Path, plus: bool, bundled: &str) -> Result<String, String> {
-    let (version, bytes) = kept(dir, plus, bundled)
-        .unwrap_or_else(|| (bundled.to_string(), if plus { NYX_PLUS_JAR } else { NYX_JAR }.to_vec()));
-    write_if_different(&mods.join(FABRIC_API_JAR_NAME), FABRIC_API_JAR)?;
+fn place(dir: &Path, mods: &Path, plus: bool, build: &Build, bundled: &str) -> Result<String, String> {
+    let (version, bytes) = kept(dir, plus, build.label, bundled).unwrap_or_else(|| (bundled.to_string(), build.nyx[plus as usize].to_vec()));
+    // The one for the Minecraft this instance had before.
+    for other in builds().iter().filter(|b| b.api_name != build.api_name) {
+        let file = mods.join(other.api_name);
+        if file.exists() && fs::remove_file(file).is_err() {
+            return Err("Minecraft is still running in this instance. Close it and try again.".into());
+        }
+    }
+    write_if_different(&mods.join(build.api_name), build.api)?;
     let keep = format!("{}-{version}.jar", edition(plus));
     for old in fs::read_dir(mods).map_err(|e| e.to_string())?.flatten() {
         let name = old.file_name();
@@ -213,8 +236,8 @@ mod tests {
     fn release(tag: &str, sha: &str) -> serde_json::Value {
         let v = tag.trim_start_matches('v');
         serde_json::json!({"tag_name": tag, "draft": false, "prerelease": false, "assets": [
-            {"name": asset_name(false, v), "digest": format!("sha256:{sha}")},
-            {"name": asset_name(true, v), "digest": format!("sha256:{sha}")}]})
+            {"name": asset_name(false, v, "26.3"), "digest": format!("sha256:{sha}")},
+            {"name": asset_name(true, v, "26.3"), "digest": format!("sha256:{sha}")}]})
     }
 
     #[test]
@@ -226,9 +249,9 @@ mod tests {
         let mut unchecked = release("v7.0.0", "aa");
         unchecked["assets"][0]["digest"] = serde_json::Value::Null;
         let all = serde_json::json!([release("v0.9.0", "aa"), other_game, early, unchecked, release("v0.10.0", "aa"), release("../x", "aa")]);
-        assert_eq!(newest(&all, false, "0.2.0").unwrap().version, "0.10.0");
-        assert!(newest(&all, false, "0.10.0").is_none());
-        assert!(newest(&serde_json::json!({"message": "rate limit"}), false, "0.2.0").is_none());
+        assert_eq!(newest(&all, false, "26.3", "0.2.0").unwrap().version, "0.10.0");
+        assert!(newest(&all, false, "26.3", "0.10.0").is_none());
+        assert!(newest(&serde_json::json!({"message": "rate limit"}), false, "26.3", "0.2.0").is_none());
     }
 
     /// One pretend GitHub: a good update, a damaged one, no internet, and changing the edition.
@@ -264,6 +287,7 @@ mod tests {
         fs::write(mods.join("NyxClient-0.0.9.jar"), "old").unwrap();
         fs::write(mods.join("sodium.jar"), "theirs").unwrap();
         let web = Client::new();
+        let build = &builds()[0];
         let names = || {
             let mut n: Vec<_> = fs::read_dir(&mods).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
             n.sort();
@@ -271,28 +295,28 @@ mod tests {
         };
 
         let said = Mutex::new(Vec::new());
-        let got = install(&web, &dir, &mods, false, &|s| said.lock().unwrap().push(s.to_string())).unwrap();
+        let got = install(&web, &dir, &mods, false, build, &|s| said.lock().unwrap().push(s.to_string())).unwrap();
         assert_eq!(got, ("98.0.0".to_string(), None));
-        assert_eq!(names(), ["NyxClient-98.0.0.jar", FABRIC_API_JAR_NAME, "sodium.jar"]);
+        assert_eq!(names(), ["NyxClient-98.0.0.jar", build.api_name, "sodium.jar"]);
         assert_eq!(fs::read(mods.join("NyxClient-98.0.0.jar")).unwrap(), b"new nyx");
         // The second start downloads nothing.
-        install(&web, &dir, &mods, false, &|s| said.lock().unwrap().push(s.to_string())).unwrap();
+        install(&web, &dir, &mods, false, build, &|s| said.lock().unwrap().push(s.to_string())).unwrap();
         assert_eq!(said.lock().unwrap().len(), 1);
 
         // A file that is not what GitHub says is thrown away; the last good one stays.
         *body.lock().unwrap() = (serde_json::json!([release("v99.0.0", &sha)]).to_string(), "damaged");
-        let got = install(&web, &dir, &mods, false, &|_| {}).unwrap();
+        let got = install(&web, &dir, &mods, false, build, &|_| {}).unwrap();
         assert_eq!(got.0, "98.0.0");
         assert!(got.1.unwrap().contains("checksum"));
-        assert!(!dir.join(asset_name(false, "99.0.0")).exists());
+        assert!(!dir.join(asset_name(false, "99.0.0", "26.3")).exists());
 
         // No internet: the update from before; for the other edition the bundled one.
         std::env::set_var("NYX_FEED", "http://127.0.0.1:1");
-        assert_eq!(install(&web, &dir, &mods, false, &|_| {}).unwrap().0, "98.0.0");
-        let got = install(&web, &dir, &mods, true, &|_| {}).unwrap();
+        assert_eq!(install(&web, &dir, &mods, false, build, &|_| {}).unwrap().0, "98.0.0");
+        let got = install(&web, &dir, &mods, true, build, &|_| {}).unwrap();
         assert_eq!(got.0, NYX_VERSION);
         assert!(got.1.is_some());
-        assert_eq!(names(), [format!("NyxClientPlus-{NYX_VERSION}.jar").as_str(), FABRIC_API_JAR_NAME, "sodium.jar"]);
+        assert_eq!(names(), [format!("NyxClientPlus-{NYX_VERSION}.jar").as_str(), build.api_name, "sodium.jar"]);
 
         // All at once: both editions and an old one; the one that never started stays empty.
         std::env::set_var("NYX_FEED", &at);
@@ -306,14 +330,18 @@ mod tests {
             legacy: false,
             mods: Vec::new(),
             tuned: true,
+            minecraft: "26.3".into(),
         });
         for (i, jar) in list.iter().zip(["NyxClient-0.1.0.jar", "NyxClientPlus-0.2.0.jar", "other.jar"]) {
             fs::create_dir_all(paths.mods_dir(i)).unwrap();
             fs::write(paths.mods_dir(i).join(jar), "old").unwrap();
         }
-        let old = |latest: &[String; 2]| list.iter().filter(|i| outdated(&dir, &paths.mods_dir(i), i.plus(), &latest[i.plus() as usize])).cloned().collect::<Vec<_>>();
+        let old = |latest: &Latest| list.iter().filter(|i| outdated(&dir, &paths.mods_dir(i), i, latest)).cloned().collect::<Vec<_>>();
         let newest = latest(&web, &dir);
-        assert_eq!(newest, ["99.0.0", "99.0.0"]);
+        let versions = |l: &Latest, game| [false, true].map(|plus| l[&(plus, game)].clone());
+        assert_eq!(versions(&newest, "26.3"), ["99.0.0", "99.0.0"]);
+        // This release has nothing for the older Minecraft.
+        assert_eq!(versions(&newest, "1.21.11"), [NYX_VERSION, NYX_VERSION]);
         assert_eq!(old(&newest).len(), 2);
         let steps = Mutex::new(Vec::new());
         update_all(&web, &paths, &old(&newest), &|n| steps.lock().unwrap().push(n)).unwrap();
@@ -322,8 +350,9 @@ mod tests {
         assert_eq!(fs::read(paths.mods_dir(&list[1]).join("NyxClientPlus-99.0.0.jar")).unwrap(), b"new nyx");
         // Without internet the newest one downloaded still counts, and a newer Nyx is never replaced.
         std::env::set_var("NYX_FEED", "http://127.0.0.1:1");
-        assert_eq!(latest(&web, &dir), ["99.0.0", "99.0.0"]);
-        assert!(!outdated(&dir, &paths.mods_dir(&list[0]), false, "98.0.0"));
+        assert_eq!(versions(&latest(&web, &dir), "26.3"), ["99.0.0", "99.0.0"]);
+        let at = |v: &str| Latest::from([((false, "26.3"), v.to_string())]);
+        assert!(!outdated(&dir, &paths.mods_dir(&list[0]), &list[0], &at("98.0.0")));
         // Another build with the same version number is replaced as well.
         fs::write(paths.mods_dir(&list[0]).join("NyxClient-99.0.0.jar"), "a test build").unwrap();
         assert_eq!(old(&newest).len(), 1);
@@ -331,10 +360,20 @@ mod tests {
         assert!(old(&newest).is_empty());
         fs::remove_file(paths.mods_dir(&list[0]).join("NyxClient-99.0.0.jar")).unwrap();
         fs::write(paths.mods_dir(&list[0]).join(format!("NyxClient-{NYX_VERSION}.jar")), "a test build").unwrap();
-        assert!(outdated(&dir, &paths.mods_dir(&list[0]), false, NYX_VERSION));
+        assert!(outdated(&dir, &paths.mods_dir(&list[0]), &list[0], &at(NYX_VERSION)));
+
+        // Another Minecraft: its own Nyx and Fabric API instead of the old ones, and no update to ask for.
+        let moved = Instance { minecraft: "1.21.11".into(), ..list[0].clone() };
+        follow(&paths, &moved).unwrap();
+        let in_mods = |f: &str| fs::read(paths.mods_dir(&moved).join(f)).ok();
+        let other = moved.build();
+        assert_eq!(other.label, "1.21.11");
+        assert!(in_mods(&format!("NyxClient-{NYX_VERSION}.jar")).unwrap() == other.nyx[0]);
+        assert!(in_mods(other.api_name).unwrap() == other.api && in_mods(build.api_name).is_none());
+        assert!(!outdated(&dir, &paths.mods_dir(&moved), &moved, &newest));
 
         // A newer launcher brings a newer Nyx than the one kept here.
-        assert_eq!(install_over(&web, &dir, &mods, false, "99.0.1", &|_| {}).unwrap().0, "99.0.1");
+        assert_eq!(install_over(&web, &dir, &mods, false, build, "99.0.1", &|_| {}).unwrap().0, "99.0.1");
         fs::remove_dir_all(&root).unwrap();
     }
 }

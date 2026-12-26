@@ -1,6 +1,6 @@
 # Nyx Launcher
 
-The launcher for [Nyx](https://github.com/strezcik/NYX-Client), a black and white visual client for Minecraft 26.3. One exe for Windows: it brings Nyx, Nyx+ and Fabric API, downloads the game and starts it.
+The launcher for [Nyx](https://github.com/strezcik/NYX-Client), a black and white visual client for Minecraft 1.21.11 to 26.3. One exe for Windows: it brings Nyx, Nyx+ and Fabric API, downloads the game and starts it.
 
 **[Download NyxLauncher.exe](https://github.com/strezcik/NYXLauncher/releases/latest/download/NyxLauncher.exe)**
 
@@ -26,7 +26,7 @@ cargo build --release    # target/release/NyxLauncher.exe
 cargo test
 ```
 
-The two Nyx jars in `assets/mods` come from the client's repository. They are used when there is no newer one on GitHub or no internet; `NYX_VERSION` in `src/launch.rs` must match them.
+The Nyx jars in `assets/mods` (one for each edition and Minecraft version) come from the client's repository. They are used when there is no newer one on GitHub or no internet; `NYX_VERSION` in `src/launch.rs` must match them.
 
 ## New version
 

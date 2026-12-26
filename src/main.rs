@@ -117,7 +117,7 @@ struct NyxApp {
     mod_tx: Sender<(u64, Result<Vec<ModHit>, String>)>,
     mod_rx: Receiver<(u64, Result<Vec<ModHit>, String>)>,
     search_due: Option<Instant>,
-    last_search: Option<(Source, String)>,
+    last_search: Option<(Source, String, String)>,
     install_rx: Option<Receiver<ModStep>>,
     installing_title: String,
     install_target: String,
@@ -735,7 +735,7 @@ impl NyxApp {
                 Ok(hits) => {
                     self.mod_results = hits;
                     if self.mod_results.is_empty() {
-                        self.mod_msg = Some(("No mods found for Fabric 26.3.".to_string(), false));
+                        self.mod_msg = Some((format!("No mods found for Fabric {}.", self.open_minecraft()), false));
                     } else if self.note_until.is_none_or(|t| t < Instant::now()) {
                         self.mod_msg = None;
                     }
@@ -792,6 +792,12 @@ impl NyxApp {
                             }
                             inst.mods.push(m);
                             added += 1;
+                        }
+                        if let Some((minecraft, off)) = outcome.moved {
+                            inst.minecraft = minecraft;
+                            for m in inst.mods.iter_mut().filter(|m| off.contains(&m.filename)) {
+                                m.filename.push_str(".disabled");
+                            }
                         }
                     }
                     launch::save_settings(&self.settings);
@@ -908,13 +914,14 @@ impl NyxApp {
         }
         let source = self.mod_source;
         let query = self.mod_query.trim().to_string();
-        self.last_search = Some((source, query.clone()));
+        let mc = self.open_minecraft();
+        self.last_search = Some((source, query.clone(), mc.clone()));
         let tx = self.mod_tx.clone();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let res = (|| -> Result<Vec<ModHit>, String> {
                 let client = market::new_client()?;
-                market::search(&client, source, &query)
+                market::search(&client, &mc, source, &query)
             })();
             let _ = tx.send((gen, res));
             ctx.request_repaint();
@@ -944,7 +951,7 @@ impl NyxApp {
         thread::spawn(move || {
             let res = (|| -> Result<market::InstallOutcome, String> {
                 let client = market::new_client()?;
-                market::install(&client, source, &project_id, &mods_dir)
+                market::install(&client, &inst.minecraft, source, &project_id, &mods_dir)
             })();
             let _ = tx.send(ModStep::End(res));
             ctx.request_repaint();
@@ -970,15 +977,55 @@ impl NyxApp {
             };
             let paths = launch::Paths::new();
             let mods_dir = paths.mods_dir(&inst);
-            let res = worlds::back_up_all(&paths.game_dir(&inst), &say).and_then(|_| market::new_client()).and_then(|client| market::update(&client, &mods_dir, &inst.mods, &say));
+            let res = worlds::back_up_all(&paths.game_dir(&inst), &say).and_then(|_| market::new_client()).and_then(|client| market::update(&client, &inst.minecraft, &mods_dir, &inst.mods, &say));
             let _ = tx.send(ModStep::End(res));
             ctx.request_repaint();
         });
     }
 
-    fn new_instance(&mut self, name: String, edition: &str, tuned: bool) -> Instance {
+    /// The Minecraft of the instance whose page is open.
+    fn open_minecraft(&self) -> String {
+        let open = self.open_instance.as_deref().unwrap_or_default();
+        self.settings.instances.iter().find(|i| i.id == open).map_or(launch::GAMES[0].0.to_string(), |i| i.minecraft.clone())
+    }
+
+    fn change_minecraft(&mut self, inst_id: &str, version: &str) {
+        let Some(inst) = self.settings.instances.iter().find(|i| i.id == inst_id).cloned() else {
+            return;
+        };
+        if self.install_rx.is_some() || self.worlds.working() || (self.busy && self.running_instance == inst.id) {
+            return;
+        }
+        self.install_target = inst.id.clone();
+        self.installing_title = format!("Minecraft {version}");
+        self.mod_msg = Some((format!("Changing to Minecraft {version}…"), false));
+        let (tx, rx) = mpsc::channel();
+        self.install_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        let next = Instance { minecraft: version.to_string(), ..inst };
+        thread::spawn(move || {
+            let say = |text: String| {
+                let _ = tx.send(ModStep::Say(text));
+                ctx.request_repaint();
+            };
+            let paths = launch::Paths::new();
+            let res = market::new_client()
+                .and_then(|client| market::change_minecraft(&client, &next.minecraft, &paths.mods_dir(&next), &next.mods, &say))
+                .map(|mut done| {
+                    // Play tries this again, so the change itself still counts.
+                    if let Err(e) = client::follow(&paths, &next) {
+                        done.warnings.push(e);
+                    }
+                    done
+                });
+            let _ = tx.send(ModStep::End(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn new_instance(&mut self, name: String, edition: &str, minecraft: &str, tuned: bool) -> Instance {
         let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let inst = Instance { id: format!("inst-{millis}"), name, memory_mb: 4096, edition: edition.into(), legacy: false, mods: Vec::new(), tuned };
+        let inst = Instance { id: format!("inst-{millis}"), name, memory_mb: 4096, edition: edition.into(), legacy: false, mods: Vec::new(), tuned, minecraft: minecraft.into() };
         self.settings.instances.push(inst.clone());
         self.settings.active_instance = inst.id.clone();
         launch::save_settings(&self.settings);
@@ -997,7 +1044,7 @@ impl NyxApp {
         if self.install_rx.is_some() {
             return;
         }
-        let inst = self.new_instance("Shared instance".into(), if shared.plus { "nyxplus" } else { "nyx" }, true);
+        let inst = self.new_instance("Shared instance".into(), if shared.plus { "nyxplus" } else { "nyx" }, &shared.minecraft, true);
         let paths = launch::Paths::new();
         if let Some(Err(e)) = shared.setup.map(|s| share::leave_setup(&paths.game_dir(&inst), &s)) {
             self.note(format!("The settings could not be saved: {e}"), true);
@@ -1014,7 +1061,7 @@ impl NyxApp {
                 let _ = tx.send(ModStep::Say(text));
                 ctx.request_repaint();
             };
-            let res = market::new_client().map(|client| market::install_all(&client, &shared.mods, &paths.mods_dir(&inst), &say));
+            let res = market::new_client().map(|client| market::install_all(&client, &inst.minecraft, &shared.mods, &paths.mods_dir(&inst), &say));
             let _ = tx.send(ModStep::End(res));
             ctx.request_repaint();
         });
@@ -1647,7 +1694,7 @@ impl NyxApp {
         painter.text(
             Pos2::new(full.left() + 38.0, full.top() + 172.0),
             Align2::LEFT_CENTER,
-            "Minecraft 26.3",
+            format!("Minecraft {} to {}", launch::GAMES[launch::GAMES.len() - 1].0, launch::GAMES[0].0),
             body(14.0),
             DIM,
         );
@@ -1824,7 +1871,7 @@ impl NyxApp {
                 i.mods.len(),
                 if i.mods.len() == 1 { "" } else { "s" }
             ),
-            None => "Pick an instance and start Minecraft 26.3.".to_string(),
+            None => "Pick an instance and start Minecraft.".to_string(),
         };
         painter.text(
             Pos2::new(cl, top + 160.0),
@@ -2082,7 +2129,7 @@ impl NyxApp {
             None => ("Not signed in".to_string(), true),
         };
         let tiles: [(&str, String, bool); 4] = [
-            ("MINECRAFT", launch::MC_VERSION.to_string(), false),
+            ("MINECRAFT", inst.as_ref().map_or(launch::GAMES[0].0.to_string(), |i| i.minecraft.clone()), false),
             ("INSTANCE", inst_value, false),
             ("JAVA", java_value, false),
             ("ACCOUNT", acc_value, acc_bad),
@@ -2982,7 +3029,7 @@ impl eframe::App for NyxApp {
         // Instant search: load top mods when the instance page opens, and search
         // a short moment after the player stops typing.
         if self.lock_done && self.tab == Tab::Instances && self.open_instance.is_some() {
-            let key = (self.mod_source, self.mod_query.trim().to_string());
+            let key = (self.mod_source, self.mod_query.trim().to_string(), self.open_minecraft());
             if self.last_search.as_ref() != Some(&key) && self.search_due.is_none() {
                 self.search_due = Some(Instant::now());
             }
@@ -3129,7 +3176,7 @@ fn run_market_test() -> ! {
     let mut failed = false;
     for src in [Source::Modrinth, Source::CurseForge] {
         println!("== {} ==", src.label());
-        match market::search(&client, src, "sodium") {
+        match market::search(&client, launch::GAMES[0].0, src, "sodium") {
             Ok(hits) => {
                 println!("search: {} hits", hits.len());
                 for h in hits.iter().take(3) {
@@ -3143,7 +3190,7 @@ fn run_market_test() -> ! {
                     );
                 }
                 // Browse check: an empty query must give the top mods, with icons.
-                match market::search(&client, src, "") {
+                match market::search(&client, launch::GAMES[0].0, src, "") {
                     Ok(top) => {
                         let first = top.first();
                         println!(
@@ -3193,7 +3240,7 @@ fn run_market_test() -> ! {
                     t.contains("sodium") && !t.contains("extra") && !t.contains("options")
                 });
                 if let Some(h) = pick {
-                    match market::install(&client, src, &h.project_id, &dir) {
+                    match market::install(&client, launch::GAMES[0].0, src, &h.project_id, &dir) {
                         Ok(outcome) => {
                             println!("install {}:", h.title);
                             for m in &outcome.mods {
@@ -3216,12 +3263,12 @@ fn run_market_test() -> ! {
                         }
                     }
                 }
-                // Version filter test: every hit must really have a Fabric 26.3 build.
+                // Version filter test: every hit must really have a build for this Minecraft.
                 if src == Source::Modrinth {
-                    if let Ok(jei) = market::search(&client, src, "jei") {
+                    if let Ok(jei) = market::search(&client, launch::GAMES[0].0, src, "jei") {
                         println!("search 'jei': {} hits, first: {}", jei.len(), jei.first().map(|h| h.title.clone()).unwrap_or_default());
                         if let Some(h) = jei.first() {
-                            match market::install(&client, src, &h.project_id, &dir) {
+                            match market::install(&client, launch::GAMES[0].0, src, &h.project_id, &dir) {
                                 Ok(_) => println!("  first 'jei' hit installs: OK"),
                                 Err(e) => { println!("  first 'jei' hit install FAILED: {e}"); failed = true; }
                             }
@@ -3233,7 +3280,7 @@ fn run_market_test() -> ! {
                     if let Some(h) = hits.iter().find(|h| h.title == "Sodium Extra") {
                         let dep_dir = std::env::temp_dir().join("nyx-market-dep-test");
                         let _ = fs::remove_dir_all(&dep_dir);
-                        match market::install(&client, src, &h.project_id, &dep_dir) {
+                        match market::install(&client, launch::GAMES[0].0, src, &h.project_id, &dep_dir) {
                             Ok(outcome) => {
                                 println!("install {} (with dependency):", h.title);
                                 for m in &outcome.mods {

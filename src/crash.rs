@@ -1,6 +1,6 @@
 //! Reads the log after a crash and says in plain words what happened, with a button that fixes it where one can.
 
-use crate::launch::{hide_console, Instance, Paths, MC_VERSION};
+use crate::launch::{hide_console, Instance, Paths};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -121,7 +121,7 @@ fn explain(log: &str, instance: &Instance, jars: &HashMap<String, Jar>, undo: bo
         }
         let needs = word("{depends ");
         return match needs.as_str() {
-            "minecraft" => crash(format!("{} isn't made for Minecraft {MC_VERSION}", name(&id)), "Minecraft can't start with it.", off(&id)),
+            "minecraft" => crash(format!("{} isn't made for Minecraft {}", name(&id), instance.minecraft), "Minecraft can't start with it.", off(&id)),
             "fabric-api" | "fabricloader" | "java" | "nyxclient" => {
                 let what = if needs == "fabricloader" { "Fabric".into() } else { name(&needs) };
                 crash(format!("{} needs another version of {what}", name(&id)), "Minecraft can't start with it.", off(&id))
@@ -179,6 +179,7 @@ mod tests {
     fn says_what_happened() {
         let mut inst = crate::launch::load_settings().instances.remove(0);
         inst.memory_mb = 4096;
+        inst.minecraft = "26.3".into();
         inst.mods = vec![serde_json::from_str(r#"{"title":"Iris","filename":"iris.jar","source":"modrinth","project_id":"x"}"#).unwrap()];
         let jars: HashMap<String, Jar> = [("iris", "Iris"), ("sodium", "Sodium"), ("byhand", "By Hand")]
             .map(|(id, name)| (id.to_string(), Jar { file: format!("{id}.jar"), name: name.into() }))

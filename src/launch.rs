@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-pub const MC_VERSION: &str = "26.3";
 pub const LAUNCHER_NAME: &str = "NyxLauncher";
 pub const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -25,22 +24,66 @@ pub const LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// It allows the device-code sign-in flow. You can set your own in Settings.
 pub const DEFAULT_CLIENT_ID: &str = "c36a9fb6-4f2a-41ff-90bd-ae7cc92031eb";
 
-const FABRIC_PROFILE_URL: &str =
-    "https://meta.fabricmc.net/v2/versions/loader/26.3/0.20.1/profile/json";
+const FABRIC_LOADER: &str = "0.20.1";
 const VERSION_MANIFEST_URL: &str =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const JAVA_LIST_URL: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
-/// Mojang's name for the Java that MC_VERSION runs on.
+/// Mojang's name for Java 25, which runs every version in GAMES.
 const JAVA_COMPONENT: &str = "java-runtime-epsilon";
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
 
 /// The Nyx inside this launcher. GitHub may have a newer one, see client.rs.
-pub const NYX_VERSION: &str = "0.2.0";
-pub const NYX_JAR: &[u8] = include_bytes!("../assets/mods/NyxClient-0.2.0.jar");
-pub const NYX_PLUS_JAR: &[u8] = include_bytes!("../assets/mods/NyxClientPlus-0.2.0.jar");
-pub const FABRIC_API_JAR: &[u8] = include_bytes!("../assets/mods/fabric-api-0.169.4+26.3.jar");
+pub const NYX_VERSION: &str = "0.3.0";
 
-pub const FABRIC_API_JAR_NAME: &str = "fabric-api-0.169.4+26.3.jar";
+/// The mods for one Minecraft version, or for a few that take the same files.
+pub struct Build {
+    /// The Minecraft in the names of released Nyx jars.
+    pub label: &'static str,
+    /// Nyx and Nyx+.
+    pub nyx: [&'static [u8]; 2],
+    pub api: &'static [u8],
+    pub api_name: &'static str,
+}
+
+macro_rules! build {
+    ($label:literal, $api:literal) => {
+        Build {
+            label: $label,
+            nyx: [
+                include_bytes!(concat!("../assets/mods/NyxClient-0.3.0+", $label, ".jar")),
+                include_bytes!(concat!("../assets/mods/NyxClientPlus-0.3.0+", $label, ".jar")),
+            ],
+            api: include_bytes!(concat!("../assets/mods/", $api)),
+            api_name: $api,
+        }
+    };
+}
+
+static BUILDS: [Build; 4] = [
+    build!("26.3", "fabric-api-0.169.4+26.3.jar"),
+    build!("26.2", "fabric-api-0.161.2+26.2.jar"),
+    build!("26.1", "fabric-api-0.155.5+26.1.2.jar"),
+    build!("1.21.11", "fabric-api-0.141.7+1.21.11.jar"),
+];
+
+/// Every Minecraft version Nyx runs on, the newest first.
+pub static GAMES: [(&str, &Build); 6] = [
+    ("26.3", &BUILDS[0]),
+    ("26.2", &BUILDS[1]),
+    ("26.1.2", &BUILDS[2]),
+    ("26.1.1", &BUILDS[2]),
+    ("26.1", &BUILDS[2]),
+    ("1.21.11", &BUILDS[3]),
+];
+
+/// What instances from before there was a choice run on.
+fn first_game() -> String {
+    "26.3".into()
+}
+
+pub fn builds() -> &'static [Build] {
+    &BUILDS
+}
 
 pub const PUBLIC_SKIES: [(&str, &str); 8] = [
     ("star-river", "Star river"),
@@ -99,11 +142,18 @@ pub struct Instance {
     /// The optimisation mods were added once. What the player removes after that stays removed.
     #[serde(default)]
     pub tuned: bool,
+    #[serde(default = "first_game")]
+    pub minecraft: String,
 }
 
 impl Instance {
     pub fn plus(&self) -> bool {
         self.edition == "nyxplus"
+    }
+
+    /// The mods for its Minecraft. A version from a newer launcher that this one doesn't know gets the newest.
+    pub fn build(&self) -> &'static Build {
+        GAMES.iter().find(|g| g.0 == self.minecraft).unwrap_or(&GAMES[0]).1
     }
 
     pub fn edition_label(&self) -> &'static str {
@@ -281,6 +331,7 @@ pub fn load_settings() -> Settings {
             legacy: paths.game.exists(),
             mods: Vec::new(),
             tuned: false,
+            minecraft: GAMES[0].0.to_string(),
         };
         settings.active_instance = inst.id.clone();
         settings.instances.push(inst);
@@ -915,12 +966,17 @@ fn run_job(
     }
     send_log(tx, &log, &format!("Account: {} ({})", account.name, account.uuid));
 
-    worlds::before_new_minecraft(&game_dir, MC_VERSION, &|s| status(&s, 0.03))?;
+    let minecraft = instance.minecraft.as_str();
+    if !GAMES.iter().any(|g| g.0 == minecraft) {
+        return Err(format!("This launcher has no Nyx for Minecraft {minecraft}. Pick another version for this instance."));
+    }
+    send_log(tx, &log, &format!("Minecraft {minecraft}"));
+    worlds::before_new_minecraft(&game_dir, minecraft, &|s| status(&s, 0.03))?;
 
     // ---- Mods ----
     status("Installing Nyx…", 0.03);
     let plus = instance.plus();
-    let (version, problem) = client::install(&client, &paths.root.join("client"), &mods_dir, plus, &|s| status(s, 0.03))?;
+    let (version, problem) = client::install(&client, &paths.root.join("client"), &mods_dir, plus, instance.build(), &|s| status(s, 0.03))?;
     if let Some(p) = problem {
         send_log(tx, &log, &format!("No Nyx update this time: {p}"));
     }
@@ -950,15 +1006,15 @@ fn run_job(
         .as_array()
         .and_then(|list| {
             list.iter()
-                .find(|v| v["id"].as_str() == Some(MC_VERSION))
+                .find(|v| v["id"].as_str() == Some(minecraft))
                 .and_then(|v| v["url"].as_str().map(|s| s.to_string()))
         })
-        .ok_or_else(|| format!("Minecraft {MC_VERSION} is not in the version list"))?;
+        .ok_or_else(|| format!("Minecraft {minecraft} is not in the version list"))?;
     let version = json_get(&version_url, &client)?;
-    let version_dir = paths.versions.join(MC_VERSION);
+    let version_dir = paths.versions.join(minecraft);
     fs::create_dir_all(&version_dir).map_err(|e| e.to_string())?;
     let _ = fs::write(
-        version_dir.join(format!("{MC_VERSION}.json")),
+        version_dir.join(format!("{minecraft}.json")),
         serde_json::to_string_pretty(&version).unwrap_or_default(),
     );
 
@@ -992,11 +1048,11 @@ fn run_job(
     }
 
     // Fabric Loader libraries and arguments.
-    let fabric = json_get(FABRIC_PROFILE_URL, &client)?;
+    let fabric = json_get(&format!("https://meta.fabricmc.net/v2/versions/loader/{minecraft}/{FABRIC_LOADER}/profile/json"), &client)?;
     let fabric_id = fabric["id"]
         .as_str()
-        .unwrap_or("fabric-loader-0.20.1-26.3")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("fabric-loader-{FABRIC_LOADER}-{minecraft}"));
     if let Some(libs) = fabric["libraries"].as_array() {
         for lib in libs {
             let name = lib["name"].as_str().unwrap_or("");
@@ -1020,7 +1076,7 @@ fn run_job(
     }
 
     // Client jar.
-    let client_jar = version_dir.join(format!("{MC_VERSION}.jar"));
+    let client_jar = version_dir.join(format!("{minecraft}.jar"));
     if let Some(c) = version.get("downloads").and_then(|d| d.get("client")) {
         lib_jobs.push(FileJob {
             url: c["url"].as_str().unwrap_or("").to_string(),

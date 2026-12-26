@@ -16,10 +16,10 @@ const EVERY: Duration = Duration::from_secs(60 * 60);
 pub struct Updates {
     /// A version newer than this launcher.
     pub found: Option<String>,
-    rx: Option<Receiver<(Option<String>, [String; 2])>>,
+    rx: Option<Receiver<(Option<String>, client::Latest)>>,
     asked: Option<Instant>,
-    /// The newest Nyx and Nyx+; empty until the first check is through.
-    latest: [String; 2],
+    /// The newest Nyx and Nyx+ for every Minecraft; empty until the first check is through.
+    latest: client::Latest,
     /// Instances with an older Nyx than that, by id.
     old: Vec<String>,
     counted: Option<Instant>,
@@ -116,7 +116,8 @@ impl NyxApp {
                 Ok((found, latest)) => {
                     // An hour without internet doesn't make the new version go away.
                     self.updates.found = found.or(self.updates.found.take());
-                    for (have, new) in self.updates.latest.iter_mut().zip(latest) {
+                    for (which, new) in latest {
+                        let have = self.updates.latest.entry(which).or_default();
                         if numbers(&new) > numbers(have) {
                             *have = new;
                         }
@@ -164,7 +165,7 @@ impl NyxApp {
             let paths = launch::Paths::new();
             let dir = paths.root.join("client");
             let latest = &self.updates.latest;
-            let old = |i: &&launch::Instance| client::outdated(&dir, &paths.mods_dir(i), i.plus(), &latest[i.plus() as usize]);
+            let old = |i: &&launch::Instance| client::outdated(&dir, &paths.mods_dir(i), i, latest);
             self.updates.old = self.settings.instances.iter().filter(old).map(|i| i.id.clone()).collect();
             if self.updates.old.is_empty() {
                 self.updates.failed = None;

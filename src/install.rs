@@ -18,12 +18,6 @@ pub enum Flow {
     Relaunch(PathBuf),
 }
 
-#[cfg(windows)]
-fn hide_console(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(0x0800_0000);
-}
-
 fn install_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|v| PathBuf::from(v).join("Programs").join("NyxLauncher"))
 }
@@ -154,37 +148,38 @@ fn install_copy(src: &Path, dir: &Path, target: &Path) -> Result<(), String> {
 fn register(dir: &Path, target: &Path) -> Result<(), String> {
     let mut errs: Vec<String> = Vec::new();
 
-    if !create_shortcut(target) {
-        errs.push("Could not create the Start Menu shortcut.".to_string());
+    match shortcut_path().map(|lnk| create_shortcut(&lnk, target)) {
+        Some(Ok(())) => {}
+        other => errs.push(format!("Could not create the Start Menu shortcut: {other:?}.")),
     }
 
     // "Apps & features" entry (per-user, so no admin rights are needed).
     let icon = format!("\"{}\",0", target.display());
     let uninstall = format!("\"{}\" --uninstall", target.display());
-    let size_kb = std::fs::metadata(target).map(|m| m.len() / 1024).unwrap_or(0).to_string();
+    let size_kb = std::fs::metadata(target).map(|m| m.len() / 1024).unwrap_or(0) as u32;
     let date = chrono::Local::now().format("%Y%m%d").to_string();
-    let values: [(&str, &str, String); 10] = [
-        ("DisplayName", "REG_SZ", APP_NAME.to_string()),
-        ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION").to_string()),
-        ("Publisher", "REG_SZ", "Nyx".to_string()),
-        ("DisplayIcon", "REG_SZ", icon),
-        ("InstallLocation", "REG_SZ", dir.display().to_string()),
-        ("UninstallString", "REG_SZ", uninstall),
-        ("NoModify", "REG_DWORD", "1".to_string()),
-        ("NoRepair", "REG_DWORD", "1".to_string()),
-        ("EstimatedSize", "REG_DWORD", size_kb),
-        ("InstallDate", "REG_SZ", date),
+    let values = [
+        ("DisplayName", Value::Text(APP_NAME.to_string())),
+        ("DisplayVersion", Value::Text(env!("CARGO_PKG_VERSION").to_string())),
+        ("Publisher", Value::Text("Nyx".to_string())),
+        ("DisplayIcon", Value::Text(icon)),
+        ("InstallLocation", Value::Text(dir.display().to_string())),
+        ("UninstallString", Value::Text(uninstall)),
+        ("NoModify", Value::Number(1)),
+        ("NoRepair", Value::Number(1)),
+        ("EstimatedSize", Value::Number(size_kb)),
+        ("InstallDate", Value::Text(date)),
     ];
-    for (name, ty, value) in &values {
-        if !reg_add(UNINSTALL_KEY, Some(name), ty, value) {
+    for (name, value) in values {
+        if !reg_set(UNINSTALL_KEY, Some(name), value) {
             errs.push(format!("Could not write the uninstall entry ({name})."));
             break;
         }
     }
 
     // App Paths lets "NyxLauncher" work from the Run box and app search.
-    if !reg_add(APP_PATH_KEY, None, "REG_SZ", &target.display().to_string())
-        || !reg_add(APP_PATH_KEY, Some("Path"), "REG_SZ", &dir.display().to_string())
+    if !reg_set(APP_PATH_KEY, None, Value::Text(target.display().to_string()))
+        || !reg_set(APP_PATH_KEY, Some("Path"), Value::Text(dir.display().to_string()))
     {
         errs.push("Could not write the App Paths entry.".to_string());
     }
@@ -196,74 +191,97 @@ fn register(dir: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
+/// Text the way Windows wants it: UTF-16 with a zero at the end.
 #[cfg(windows)]
-fn powershell(script: &str, envs: &[(&str, &Path)]) -> Command {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    for (key, value) in envs {
-        cmd.env(key, value);
-    }
-    hide_console(&mut cmd);
-    cmd
+fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.as_ref().encode_wide().chain([0]).collect()
 }
 
 #[cfg(windows)]
-fn create_shortcut(target: &Path) -> bool {
-    let Some(lnk) = shortcut_path() else {
-        return false;
+fn create_shortcut(lnk: &Path, target: &Path) -> windows::core::Result<()> {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    let dir = target.parent().unwrap_or(target);
+    let (file, to, folder, about) = (wide(lnk), wide(target), wide(dir), wide("Nyx Launcher - Minecraft launcher for the Nyx client"));
+    if let Some(menu) = lnk.parent() {
+        std::fs::create_dir_all(menu)?;
+    }
+    // SAFETY: every text outlives the calls, and COM is closed after the last object is gone.
+    unsafe {
+        let started = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let made = (|| {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(PCWSTR(to.as_ptr()))?;
+            link.SetWorkingDirectory(PCWSTR(folder.as_ptr()))?;
+            link.SetIconLocation(PCWSTR(to.as_ptr()), 0)?;
+            link.SetDescription(PCWSTR(about.as_ptr()))?;
+            link.cast::<IPersistFile>()?.Save(PCWSTR(file.as_ptr()), true)
+        })();
+        if started {
+            CoUninitialize();
+        }
+        made
+    }
+}
+
+/// Writes one value of a key under HKCU, which is made when it is missing. No name is the key's own value.
+#[cfg(windows)]
+fn reg_set(key: &str, name: Option<&str>, value: Value) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ};
+
+    let (key, name) = (wide(key), name.map(wide));
+    let (kind, data) = match value {
+        Value::Text(t) => (REG_SZ, wide(t).iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()),
+        Value::Number(n) => (REG_DWORD, n.to_le_bytes().to_vec()),
     };
-    const SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-$dir = Split-Path -Parent $env:NYX_LNK
-if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-$shell = New-Object -ComObject WScript.Shell
-$sc = $shell.CreateShortcut($env:NYX_LNK)
-$sc.TargetPath = $env:NYX_TARGET
-$sc.WorkingDirectory = Split-Path -Parent $env:NYX_TARGET
-$sc.IconLocation = "$env:NYX_TARGET,0"
-$sc.Description = 'Nyx Launcher - Minecraft launcher for the Nyx client'
-$sc.Save()
-"#;
-    let ok = powershell(SCRIPT, &[("NYX_LNK", &lnk), ("NYX_TARGET", target)])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    ok && lnk.is_file()
+    let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+    // SAFETY: the texts and the data outlive the call, and the length is the data's own.
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), name, kind.0, Some(data.as_ptr().cast()), data.len() as u32).is_ok() }
 }
 
 #[cfg(windows)]
-fn run_reg(args: &[&str]) -> bool {
-    let mut cmd = Command::new("reg.exe");
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    hide_console(&mut cmd);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn reg_add(key: &str, name: Option<&str>, ty: &str, value: &str) -> bool {
-    let full = format!("HKCU\\{key}");
-    match name {
-        Some(n) => run_reg(&["add", &full, "/v", n, "/t", ty, "/d", value, "/f"]),
-        None => run_reg(&["add", &full, "/ve", "/t", ty, "/d", value, "/f"]),
-    }
+enum Value {
+    Text(String),
+    Number(u32),
 }
 
 #[cfg(windows)]
 fn key_exists(key: &str) -> bool {
-    run_reg(&["query", &format!("HKCU\\{key}")])
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+
+    let (key, mut open) = (wide(key), HKEY::default());
+    // SAFETY: the key is closed again only when it was opened.
+    unsafe {
+        let found = RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut open).is_ok();
+        if found {
+            let _ = RegCloseKey(open);
+        }
+        found
+    }
+}
+
+#[cfg(windows)]
+fn reg_delete(key: &str) {
+    let key = wide(key);
+    // SAFETY: the text outlives the call.
+    let _ = unsafe { windows::Win32::System::Registry::RegDeleteTreeW(windows::Win32::System::Registry::HKEY_CURRENT_USER, windows::core::PCWSTR(key.as_ptr())) };
+}
+
+/// Opens a web page in the browser. Only web pages: the addresses come from the internet.
+#[cfg(windows)]
+pub fn open_page(url: &str) {
+    use windows::core::{w, PCWSTR};
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return;
+    }
+    let url = wide(url);
+    // SAFETY: the text outlives the call.
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
 }
 
 /// Starts the installed launcher in place of this process.
@@ -283,20 +301,20 @@ pub fn uninstall() -> ! {
     if let Some(lnk) = shortcut_path() {
         let _ = std::fs::remove_file(lnk);
     }
-    let _ = run_reg(&["delete", &format!("HKCU\\{UNINSTALL_KEY}"), "/f"]);
-    let _ = run_reg(&["delete", &format!("HKCU\\{APP_PATH_KEY}"), "/f"]);
+    reg_delete(UNINSTALL_KEY);
+    reg_delete(APP_PATH_KEY);
     if let Some(dir) = install_dir() {
         let target = dir.join(EXE_NAME);
         let running_installed = std::env::current_exe()
             .map(|c| same_path(&std::fs::canonicalize(&c).unwrap_or(c), &target))
             .unwrap_or(false);
         if running_installed {
-            // A running exe cannot delete itself. Clean the folder after this process ends.
-            let script = "Start-Sleep -Milliseconds 800; Remove-Item -LiteralPath $env:NYX_DIR -Recurse -Force -ErrorAction SilentlyContinue";
-            let _ = powershell(script, &[("NYX_DIR", &dir)]).spawn();
-        } else {
-            let _ = std::fs::remove_dir_all(&dir);
+            // A running exe cannot be deleted, but it can be moved: Windows empties its temp folder by itself.
+            let temp = std::env::temp_dir();
+            let _ = std::env::set_current_dir(&temp);
+            let _ = std::fs::rename(&target, temp.join(format!("NyxLauncher-removed-{}.exe", std::process::id())));
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     // User data in %APPDATA%\NyxLauncher (settings, instances, mods) is kept.
     std::process::exit(0);
@@ -321,5 +339,33 @@ fn log_error(msg: &str) {
     {
         use std::io::Write;
         let _ = writeln!(f, "{} {msg}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_and_registry() {
+        let dir = std::env::temp_dir().join(format!("nyx-install-test-{}", std::process::id()));
+        let exe = std::env::current_exe().unwrap();
+        create_shortcut(&dir.join("menu").join("Nyx.lnk"), &exe).unwrap();
+        let link = std::fs::read(dir.join("menu").join("Nyx.lnk")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let name = wide(exe.file_name().unwrap());
+        let name: Vec<u8> = name[..name.len() - 1].iter().flat_map(|c| c.to_le_bytes()).collect();
+        assert!(link.windows(name.len()).any(|w| w == name), "the shortcut points somewhere else");
+
+        let key = format!(r"Software\NyxLauncherTest{}", std::process::id());
+        assert!(!key_exists(&key));
+        assert!(reg_set(&key, None, Value::Text("ünder".into())) && reg_set(&key, Some("Size"), Value::Number(7)));
+        assert!(key_exists(&key));
+        // Read back by Windows' own tool.
+        let out = Command::new("reg.exe").args(["query", &format!(r"HKCU\{key}")]).output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).to_string();
+        reg_delete(&key);
+        assert!(out.contains("REG_SZ") && out.contains("nder") && out.contains("0x7"), "{out}");
+        assert!(!key_exists(&key));
     }
 }

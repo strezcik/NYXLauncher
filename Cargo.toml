@@ -1,6 +1,6 @@
 [package]
 name = "nyx-launcher"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "A fast, slick launcher for the Nyx Minecraft client"
 license = "GPL-3.0-only"
@@ -19,6 +19,9 @@ sha1 = "0.10"
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

@@ -1310,10 +1310,7 @@ pub fn open_folder(path: &Path) {
 pub fn open_url(url: &str) {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]);
-        hide_console(&mut cmd);
-        let _ = cmd.spawn();
+        crate::install::open_page(url);
     }
     #[cfg(target_os = "macos")]
     {
